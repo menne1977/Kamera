@@ -12,7 +12,12 @@ import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.*
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.ExifInterface
 import android.media.Image
@@ -33,11 +38,15 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.*
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), SensorEventListener {
 
     // ------------------------------------------------------------------ Modi
     enum class Mode(val title: String, val hint: String) {
-        AUTO("AUTO", "Automatik – Kamera regelt alles, Belichtung mit EV korrigieren"),
+        AUTO("AUTO", "Automatik – tippen = Fokus/Belichtung, lange drücken = sperren, 2 Finger = Zoom"),
+        PORTRAIT("PORTRÄT", "Person wird erkannt, Hintergrund weichgezeichnet (Stärke: UNSCHÄRFE)"),
+        LANDSCAPE("LANDSCHAFT", "HDR: 3 Belichtungen werden verschmolzen – Himmel und Schatten mit Zeichnung. Ruhig halten"),
+        MACRO("MAKRO", "Nah ran (ca. 3–10 cm). Kamera mit kürzester Naheinstellung wird gewählt, rote Punkte = scharf"),
+        PANORAMA("360°", "Auslösen, dann langsam nach rechts drehen – Punkt in den Kreis bringen, Bilder kommen automatisch"),
         MANUAL("MANUELL", "Alles von Hand: ISO, Verschlusszeit, Fokus, Weißabgleich"),
         STARS("STERNE", "Stativ! Fokus ∞, hohe ISO, lange Belichtung. Mehrere Bilder = weniger Rauschen"),
         TRAILS("STERNSPUREN", "Viele Bilder werden aufgehellt übereinandergelegt → Sternspuren / Lichtspuren"),
@@ -49,7 +58,8 @@ class MainActivity : Activity() {
     private enum class Param(val title: String) {
         ISO("ISO"), TIME("ZEIT"), FOCUS("FOKUS"), WB("WB"), EV("EV"),
         FRAMES("BILDER"), INTERVAL("ABSTAND"), TIMER("TIMER"), ZOOM("ZOOM"),
-        VEXP("BELICHT."), RES("AUFLÖSUNG"), FPS("FPS")
+        VEXP("BELICHT."), RES("AUFLÖSUNG"), FPS("FPS"),
+        HDR("HDR"), BLUR("UNSCHÄRFE"), PANO("PANORAMA")
     }
 
     // ------------------------------------------------------------------ Kamera
@@ -128,6 +138,56 @@ class MainActivity : Activity() {
     private var recStartMs = 0L
     private var lastMime = "image/*"
 
+    // Neue Funktionen
+    private var hdrOn = true
+    private var blurStrength = 5
+    private var pano360 = true
+    private var fullscreen = false
+    private var wide169 = false
+    private var peakingOn = false
+    private var zebraOn = false
+    private var histOn = true
+    private var levelOn = true
+    private var keepOriginal = true
+    private var prevCamIndex = -1
+    private var camMinFocus = listOf<Float>()
+    private var camFacing = listOf<Int>()
+    private var tapRegion: MeteringRectangle? = null
+    private var aeLock = false
+    private var maxAfRegions = 0
+    private var maxAeRegions = 0
+    private var fxActive = 0f
+    private var activeShort = 0
+    private var focalMm = 0f
+    private var physShortMm = 0f
+    private lateinit var assist: AssistOverlay
+    private lateinit var topBar: View
+    private lateinit var bottomBar: View
+    private var anaThread: HandlerThread? = null
+    private var anaHandler: Handler? = null
+    @Volatile private var anaBusy = false
+    private var sensorManager: SensorManager? = null
+    private val rotM = FloatArray(9)
+    private var yawDeg = 0.0
+    private var yawUnwrapped = 0.0
+    private var lastYaw = Double.NaN
+    private var pitchDeg = 0.0
+    private var lastSensorMs = 0L
+    private var yawRate = 0.0
+
+    private inner class Pano(val targets: List<Double>, val full: Boolean) {
+        val frames = ArrayList<Processing.PanoFrame>()
+        var yaw0 = 0.0
+        var pitch0 = 0.0
+        var next = 0
+        var pending = false
+        var exp = 0L
+        var isoV = 0
+        var focus = 0f
+        var finished = false
+    }
+    @Volatile private var pano: Pano? = null
+
     // Weißabgleich-Referenz (Tageslicht) für Kelvin
     private var refGains: RggbChannelVector? = null
     private var refTransform: ColorSpaceTransform? = null
@@ -139,7 +199,10 @@ class MainActivity : Activity() {
     private var lastInfoUpdate = 0L
 
     // ------------------------------------------------------------------ Aufnahme
-    private inner class Job(val m: Mode, val total: Int, val stack: Stacker?, val wantRaw: Boolean) {
+    private inner class Job(val m: Mode, val total: Int, val stack: Stacker?, val wantRaw: Boolean,
+                            val kind: Int = 0, val collect: ArrayList<ByteArray>? = null) {
+        var baseExp = 0L
+        var baseIso = 0
         var taken = 0
         var received = 0
         var saved = 0
@@ -208,6 +271,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         startThreads()
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        sensorManager?.let { sm ->
+            val rv = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            if (rv != null) sm.registerListener(this, rv, SensorManager.SENSOR_DELAY_GAME)
+        }
+        main.postDelayed(analysisTick, 500)
         applyRedMode()
         hideSystemBars()
         if (texture.isAvailable) openCamera()
@@ -215,6 +284,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         if (recording) stopRecording()
+        pano = null; assist.pano = null
+        sensorManager?.unregisterListener(this)
         job?.let { it.cancelled = true }
         job = null
         countdown = 0
@@ -235,6 +306,9 @@ class MainActivity : Activity() {
         if (camThread == null) {
             camThread = HandlerThread("kamera").also { it.start(); camHandler = Handler(it.looper) }
         }
+        if (anaThread == null) {
+            anaThread = HandlerThread("analyse").also { it.start(); anaHandler = Handler(it.looper) }
+        }
         if (procThread == null) {
             procThread = HandlerThread("verarbeitung").also { it.start(); procHandler = Handler(it.looper) }
         }
@@ -242,6 +316,7 @@ class MainActivity : Activity() {
 
     private fun stopThreads() {
         camThread?.quitSafely(); camThread = null; camHandler = null
+        anaThread?.quitSafely(); anaThread = null; anaHandler = null; anaBusy = false
         // Verarbeitung darf noch fertig speichern
         procThread?.quitSafely(); procThread = null; procHandler = null
     }
@@ -281,6 +356,17 @@ class MainActivity : Activity() {
         recordAudio = prefs.getBoolean("audio", true)
         stabilize = prefs.getBoolean("stab", true)
         hevc = prefs.getBoolean("hevc", false)
+        hdrOn = prefs.getBoolean("hdr", true)
+        blurStrength = prefs.getInt("blur", 5)
+        pano360 = prefs.getBoolean("p360", true)
+        fullscreen = prefs.getBoolean("full", false)
+        wide169 = prefs.getBoolean("w169", false)
+        peakingOn = prefs.getBoolean("peak", false)
+        zebraOn = prefs.getBoolean("zebra", false)
+        histOn = prefs.getBoolean("hist", true)
+        levelOn = prefs.getBoolean("level", true)
+        keepOriginal = prefs.getBoolean("orig", true)
+        prevCamIndex = prefs.getInt("prevcam", -1)
     }
 
     private fun savePrefs() {
@@ -293,12 +379,17 @@ class MainActivity : Activity() {
             .putBoolean("red", redMode).putBoolean("vol", volumeShutter).putInt("cam", camIndex)
             .putBoolean("vman", videoManual).putInt("vres", videoResIndex).putInt("fps", fps)
             .putBoolean("audio", recordAudio).putBoolean("stab", stabilize).putBoolean("hevc", hevc)
+            .putBoolean("hdr", hdrOn).putInt("blur", blurStrength).putBoolean("p360", pano360)
+            .putBoolean("full", fullscreen).putBoolean("w169", wide169).putBoolean("peak", peakingOn)
+            .putBoolean("zebra", zebraOn).putBoolean("hist", histOn).putBoolean("level", levelOn)
+            .putBoolean("orig", keepOriginal).putInt("prevcam", prevCamIndex)
             .apply()
     }
 
     // ================================================================== Kameras finden
     private fun findCameras() {
         val ids = ArrayList<String>(); val names = ArrayList<String>()
+        val mf = ArrayList<Float>(); val fc = ArrayList<Int>()
         var back = 0; var front = 0
         try {
             for (id in cm.cameraIdList) {
@@ -313,10 +404,13 @@ class MainActivity : Activity() {
                     else -> "Extern"
                 }
                 val extra = (if (f != null) " · %.1f mm".format(f) else "") + (if (man) " · manuell" else " · nur Auto")
-                ids.add(id); names.add(label + extra)
+                val minF = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                val near = if (minF > 0f) " · ab ${(100f / minF).roundToInt()} cm" else ""
+                ids.add(id); names.add(label + extra + near)
+                mf.add(minF); fc.add(facing ?: -1)
             }
         } catch (e: Exception) { }
-        cameraIds = ids; cameraNames = names
+        cameraIds = ids; cameraNames = names; camMinFocus = mf; camFacing = fc
         if (camIndex !in cameraIds.indices) camIndex = 0
     }
 
@@ -341,13 +435,22 @@ class MainActivity : Activity() {
         vstabModes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
         oisModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
         fpsRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: arrayOf()
+        maxAfRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        maxAeRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val act = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        activeShort = if (act != null) min(act.width(), act.height()) else 0
+        fxActive = c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)?.getOrNull(0) ?: 0f
+        focalMm = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+        physShortMm = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.let { min(it.width, it.height) } ?: 0f
+        tapRegion = null; aeLock = false
+        if (::assist.isInitialized) assist.lockText = ""
         iso = iso.coerceIn(isoRange.lower, isoRange.upper)
         expNs = expNs.coerceIn(expRange.lower, expRange.upper)
         focusD = focusD.coerceIn(0f, max(minFocus, 0f))
         evIndex = evIndex.coerceIn(evRange.lower, evRange.upper)
         zoom = zoom.coerceIn(1f, max(1f, zoomMax))
         if (minFocus <= 0f) afAuto = true
-        if (!manualOk && mode != Mode.AUTO && mode != Mode.INTERVAL && mode != Mode.VIDEO) mode = Mode.AUTO
+        if (!manualOk && needsManual(mode)) mode = Mode.AUTO
         refGains = null; refTransform = null
         isoSteps = buildIsoSteps(); timeSteps = buildTimeSteps()
     }
@@ -365,7 +468,10 @@ class MainActivity : Activity() {
             readCharacteristics(c)
             val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
             val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
-            val big = jpegSizes.maxByOrNull { it.width.toLong() * it.height }!!
+            val biggest = jpegSizes.maxByOrNull { it.width.toLong() * it.height }!!
+            val wantAspect = if (wide169) 16f / 9f else biggest.width.toFloat() / biggest.height
+            val big = jpegSizes.filter { abs(it.width.toFloat() / it.height - wantAspect) < 0.03f }
+                .maxByOrNull { it.width.toLong() * it.height } ?: biggest
             val aspect = big.width.toFloat() / big.height
             val jpegSize = if (fullRes) big else {
                 jpegSizes.filter { it.width.toLong() * it.height <= 13_000_000L && abs(it.width.toFloat() / it.height - aspect) < 0.02f }
@@ -486,7 +592,12 @@ class MainActivity : Activity() {
     }
 
     // ================================================================== Anfragen bauen
-    private fun isManual(m: Mode = mode) = manualOk && m != Mode.AUTO && (m != Mode.VIDEO || videoManual)
+    private fun isManual(m: Mode = mode) = manualOk && when (m) {
+        Mode.MANUAL, Mode.STARS, Mode.TRAILS, Mode.LONG, Mode.INTERVAL -> true
+        Mode.VIDEO -> videoManual
+        else -> false
+    }
+    private fun needsManual(m: Mode) = m == Mode.MANUAL || m == Mode.STARS || m == Mode.TRAILS || m == Mode.LONG
     private fun frameNs() = 1_000_000_000L / max(1, fps)
     private fun curTimeSteps(): List<Long> =
         if (mode == Mode.VIDEO) timeSteps.filter { it <= frameNs() }.ifEmpty { listOf(frameNs()) } else timeSteps
@@ -503,6 +614,12 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, min(expNs, frameNs()))
             b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs())
+        } else if (pano != null && manualOk && pano!!.exp > 0) {
+            val pz = pano!!
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, pz.exp)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, pz.isoV)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, max(pz.exp, 33_000_000L))
         } else if (isManual()) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             if (still) {
@@ -522,7 +639,16 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
         }
         // Fokus
-        if (afAuto || minFocus <= 0f) {
+        val tr = tapRegion
+        if (pano != null && minFocus > 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, pano!!.focus)
+        } else if (afAuto && tr != null && maxAfRegions > 0) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tr))
+        } else if (afAuto && mode == Mode.MACRO && afModes().contains(CaptureRequest.CONTROL_AF_MODE_MACRO)) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_MACRO)
+        } else if (afAuto || minFocus <= 0f) {
             b.set(CaptureRequest.CONTROL_AF_MODE, if (video) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                 else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         } else {
@@ -530,6 +656,11 @@ class MainActivity : Activity() {
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusD)
         }
         applyWb(b)
+        if (tr != null && maxAeRegions > 0 && !isManual()) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tr))
+        if (aeLock || pano != null) {
+            b.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+        }
         // Stabilisierung: im Video an (wenn gewünscht), bei Stativ-Modi aus
         if (video && stabilize && vstabModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON))
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
@@ -561,6 +692,8 @@ class MainActivity : Activity() {
         if (flashOk) b.set(CaptureRequest.FLASH_MODE,
             if (torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
     }
+
+    private fun afModes(): IntArray = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
 
     private val wbPresetModes = intArrayOf(
         CaptureRequest.CONTROL_AWB_MODE_AUTO, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
@@ -643,6 +776,7 @@ class MainActivity : Activity() {
     // ================================================================== Auslöser
     private fun onShutter() {
         if (recording) { stopRecording(); return }
+        if (pano != null) { finishPano(); return }
         val j = job
         if (j != null) { cancelJob(j); return }
         if (countdown > 0 || shutter.state == 2) {
@@ -673,10 +807,17 @@ class MainActivity : Activity() {
     private fun startJob() {
         countdown = 0
         if (mode == Mode.VIDEO) { startRecording(); return }
+        if (mode == Mode.PANORAMA) { startPano(); return }
         val s = session ?: return
         val m = mode
-        val total = when (m) {
-            Mode.AUTO, Mode.MANUAL -> 1
+        // kind: 0 normal, 1 Porträt, 2 HDR
+        val kind = when {
+            m == Mode.PORTRAIT -> 1
+            (m == Mode.LANDSCAPE || m == Mode.AUTO) && hdrOn && manualOk && liveExp > 0 -> 2
+            else -> 0
+        }
+        val total = if (kind == 2) 3 else when (m) {
+            Mode.AUTO, Mode.MANUAL, Mode.PORTRAIT, Mode.LANDSCAPE, Mode.MACRO, Mode.PANORAMA -> 1
             Mode.STARS -> frames
             Mode.TRAILS, Mode.LONG -> max(2, frames)
             Mode.INTERVAL -> frames
@@ -687,8 +828,9 @@ class MainActivity : Activity() {
             (m == Mode.LONG || m == Mode.STARS) && total > 1 -> Stacker(lighten = false)
             else -> null
         }
-        val wantRaw = saveRaw && rawReader != null && total == 1
-        val j = Job(m, total, stack, wantRaw)
+        val wantRaw = saveRaw && rawReader != null && total == 1 && kind == 0
+        val j = Job(m, total, stack, wantRaw, kind, if (kind > 0) ArrayList() else null)
+        j.baseExp = liveExp; j.baseIso = liveIso
         j.startMs = SystemClock.uptimeMillis()
         j.startWall = System.currentTimeMillis()
         job = j
@@ -706,7 +848,20 @@ class MainActivity : Activity() {
         if (j.wantRaw) b.addTarget(rawReader!!.surface)
         applyCommon(b, true)
         if (!isManual()) b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-        b.set(CaptureRequest.JPEG_ORIENTATION, if (j.stack != null) 0 else sensorOrientation)
+        if (j.kind == 2) {
+            // Belichtungsreihe: normal, -2 EV, +2 EV
+            val factor = when (j.taken) { 1 -> 0.25; 2 -> 4.0; else -> 1.0 }
+            var e = (j.baseExp * factor).toLong()
+            var isoV = j.baseIso
+            if (e > expRange.upper) { isoV = (isoV * e.toDouble() / expRange.upper).toInt(); e = expRange.upper }
+            e = e.coerceIn(expRange.lower, expRange.upper)
+            isoV = isoV.coerceIn(isoRange.lower, isoRange.upper)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, e)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, e)
+        }
+        b.set(CaptureRequest.JPEG_ORIENTATION, if (j.stack != null || j.collect != null) 0 else sensorOrientation)
         b.set(CaptureRequest.JPEG_QUALITY, jpegQuality.toByte())
         if (rawOk) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
             if (j.wantRaw) CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON else CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_OFF)
@@ -747,10 +902,15 @@ class MainActivity : Activity() {
         val buf = img.planes[0].buffer
         val bytes = ByteArray(buf.remaining()); buf.get(bytes)
         img.close()
+        val pz = pano
+        if (pz != null) { onPanoJpeg(pz, bytes); return }
         val j = job ?: return
         j.received++
         val st = j.stack
-        if (st != null) {
+        val col = j.collect
+        if (col != null) {
+            col.add(bytes)
+        } else if (st != null) {
             procHandler?.post { st.add(bytes) }
         } else {
             val idx = j.received
@@ -849,7 +1009,26 @@ class MainActivity : Activity() {
                 startPreview()
             }
         }
-        if (st != null && ph != null) {
+        val col = j.collect
+        if (col != null && ph != null) {
+            main.post { setBig(if (j.kind == 1) "Porträt wird berechnet …" else "HDR wird berechnet …") }
+            ph.post {
+                try {
+                    if (col.isNotEmpty()) {
+                        if (keepOriginal) saveOriginalRotated(col[0], stamp(j.startWall))
+                        val bmp = if (j.kind == 1) Processing.portrait(col[0], sensorOrientation, blurStrength)
+                                  else Processing.hdrFuse(col, sensorOrientation)
+                        if (bmp != null) saveBitmap(bmp, "${stamp(j.startWall)}_${if (j.kind == 1) "Portraet" else "HDR"}")
+                        else main.post { toast("Berechnung nicht möglich") }
+                    }
+                } catch (e: OutOfMemoryError) {
+                    main.post { toast("Zu wenig Speicher") }
+                } catch (e: Exception) {
+                    main.post { toast("Fehler: ${e.message}") }
+                }
+                done.run()
+            }
+        } else if (st != null && ph != null) {
             main.post { setBig("Verrechne ${j.received} Bilder …") }
             ph.post {
                 try {
@@ -1016,7 +1195,255 @@ class MainActivity : Activity() {
 
     private val reopenLater = Runnable { reopenCamera() }
 
+    // ================================================================== Panorama
+    private fun hfovDeg(): Double {
+        // horizontaler Bildwinkel im Hochformat (kurze Sensorseite)
+        val f = if (fxActive > 0 && activeShort > 0) fxActive.toDouble() / activeShort
+                else if (physShortMm > 0 && focalMm > 0) focalMm.toDouble() / physShortMm else 0.8
+        return Math.toDegrees(2 * atan(0.5 / f))
+    }
+
+    private fun startPano() {
+        if (session == null) return
+        if (lastYaw.isNaN()) { toast("Kein Lagesensor – Panorama nicht möglich"); return }
+        val fov = hfovDeg()
+        val step = fov * 0.55
+        val targets = ArrayList<Double>()
+        if (pano360) {
+            val n = ceil(360.0 / step).toInt().coerceAtLeast(3)
+            for (k in 0 until n) targets.add(k * 360.0 / n)
+        } else {
+            val span = max(0.0, 180.0 - fov)
+            val n = (ceil(span / step).toInt() + 1).coerceAtLeast(2)
+            for (k in 0 until n) targets.add(k * span / (n - 1))
+        }
+        val p = Pano(targets, pano360)
+        p.yaw0 = yawUnwrapped; p.pitch0 = pitchDeg
+        p.exp = liveExp; p.isoV = liveIso; p.focus = liveFocus
+        zoom = 1f
+        pano = p
+        shutter.state = 1
+        startPreview()
+        updatePanoUi()
+    }
+
+    private fun checkPanoCapture() {
+        val p = pano ?: return
+        if (p.finished || p.pending) return
+        if (p.next >= p.targets.size) { finishPano(); return }
+        val rel = yawUnwrapped - p.yaw0
+        val diff = p.targets[p.next] - rel
+        val pd = pitchDeg - p.pitch0
+        if (abs(diff) < 2.0 && abs(pd) < 4.0 && abs(yawRate) < 20.0) capturePano(p, rel, pitchDeg)
+    }
+
+    private fun capturePano(p: Pano, relDeg: Double, pitch: Double) {
+        val s = session ?: return; val d = device ?: return
+        p.pending = true
+        val yawR = Math.toRadians(relDeg); val pitchR = Math.toRadians(pitch - p.pitch0)
+        camHandler?.post {
+            try {
+                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                b.addTarget(jpegReader!!.surface)
+                applyCommon(b, true)
+                b.set(CaptureRequest.JPEG_ORIENTATION, 0)
+                b.set(CaptureRequest.JPEG_QUALITY, 92.toByte())
+                panoMeta = doubleArrayOf(yawR, pitchR)
+                s.capture(b.build(), null, camHandler)
+            } catch (e: Exception) {
+                p.pending = false
+            }
+        }
+    }
+
+    @Volatile private var panoMeta = doubleArrayOf(0.0, 0.0)
+
+    /** Kamera-Thread */
+    private fun onPanoJpeg(p: Pano, bytes: ByteArray) {
+        if (p.finished) return
+        val meta = panoMeta
+        p.frames.add(Processing.PanoFrame(bytes, meta[0], meta[1]))
+        main.post {
+            p.next++
+            p.pending = false
+            updatePanoUi()
+            if (p.next >= p.targets.size) finishPano()
+        }
+    }
+
+    private fun updatePanoUi() {
+        val p = pano
+        if (p == null) { assist.pano = null; assist.invalidate(); return }
+        val rel = (yawUnwrapped - p.yaw0).toFloat()
+        val next = if (p.next < p.targets.size) p.targets[p.next].toFloat() else rel
+        val pd = (pitchDeg - p.pitch0).toFloat()
+        val msg = when {
+            p.pending -> "Aufnahme …"
+            rel < next - 25 -> "langsam nach rechts drehen"
+            rel > next + 3 -> "zu weit – etwas zurück"
+            abs(pd) > 4 -> if (pd > 0) "etwas tiefer halten" else "etwas höher halten"
+            else -> "ruhig halten"
+        }
+        assist.pano = AssistOverlay.PanoUi(rel, next, p.frames.size, p.targets.size, -pd, msg)
+        assist.invalidate()
+    }
+
+    private fun finishPano() {
+        val p = pano ?: return
+        if (p.finished) return
+        p.finished = true
+        pano = null
+        assist.pano = null; assist.invalidate()
+        shutter.state = 0
+        startPreview()
+        if (p.frames.size < 2) { toast("Zu wenig Bilder für ein Panorama"); return }
+        setBig("Panorama wird berechnet …")
+        val fr = ArrayList(p.frames)
+        val full = p.full && p.next >= p.targets.size
+        procHandler?.post {
+            try {
+                val bmp = Processing.panorama(fr, sensorOrientation, fxActive, activeShort, focalMm, physShortMm, full)
+                if (bmp != null) saveBitmap(bmp, "${stamp(System.currentTimeMillis())}_Panorama${if (full) "360" else ""}")
+                else main.post { toast("Panorama nicht möglich") }
+            } catch (e: OutOfMemoryError) {
+                main.post { toast("Zu wenig Speicher für das Panorama") }
+            } catch (e: Exception) {
+                main.post { toast("Panorama-Fehler: ${e.message}") }
+            }
+            setBig("")
+        }
+    }
+
+    // ================================================================== Lagesensor
+    override fun onSensorChanged(e: SensorEvent) {
+        SensorManager.getRotationMatrixFromVector(rotM, e.values)
+        // Blickrichtung der Rückkamera = -Z des Geräts
+        val fx = -rotM[2]; val fy = -rotM[5]; val fz = -rotM[8]
+        val yaw = Math.toDegrees(atan2(fx.toDouble(), fy.toDouble()))
+        val now = SystemClock.uptimeMillis()
+        if (!lastYaw.isNaN()) {
+            var d = yaw - lastYaw
+            if (d > 180) d -= 360; if (d < -180) d += 360
+            yawUnwrapped += d
+            val dt = (now - lastSensorMs).coerceAtLeast(1)
+            yawRate = yawRate * 0.7 + (d / dt * 1000.0) * 0.3
+        }
+        lastYaw = yaw; yawDeg = yaw; lastSensorMs = now
+        pitchDeg = Math.toDegrees(asin(fz.toDouble().coerceIn(-1.0, 1.0)))
+        // "oben" im Gerätesystem für die Wasserwaage
+        assist.upX = rotM[6]; assist.upY = rotM[7]
+        if (pano != null) { checkPanoCapture(); updatePanoUi() }
+        else if (levelOn) assist.invalidate()
+    }
+
+    override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+
+    // ================================================================== Live-Analyse
+    private fun peakingActive() = peakingOn || mode == Mode.MACRO || (!afAuto && openParam == Param.FOCUS)
+
+    private val analysisTick = object : Runnable {
+        override fun run() {
+            main.postDelayed(this, 220)
+            val wantPeak = peakingActive(); val wantZebra = zebraOn; val wantHist = histOn
+            assist.showPeak = wantPeak; assist.showZebra = wantZebra; assist.showHist = wantHist
+            assist.showLevel = levelOn
+            if (!(wantPeak || wantZebra || wantHist) || !texture.isAvailable || job != null) {
+                if (assist.analysis != null) { assist.analysis = null; assist.invalidate() }
+                return
+            }
+            if (anaBusy) return
+            val h = anaHandler ?: return
+            val tw = texture.width; val th = texture.height
+            if (tw <= 0 || th <= 0) return
+            val aw = 220; val ah = (aw.toLong() * th / tw).toInt().coerceAtLeast(1)
+            val bmp = try { texture.getBitmap(aw, ah) } catch (e: Exception) { null } ?: return
+            anaBusy = true
+            h.post {
+                try {
+                    val a = Processing.analyze(bmp, wantPeak, wantZebra)
+                    main.post { assist.analysis = a; assist.invalidate() }
+                } catch (e: Exception) { }
+                bmp.recycle()
+                anaBusy = false
+            }
+        }
+    }
+
+    // ================================================================== Tippen / Zoom
+    private fun tapFocus(x: Float, y: Float) {
+        val c = chars ?: return
+        val act = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val tw = texture.width.toFloat(); val th = texture.height.toFloat()
+        if (tw <= 0 || th <= 0) return
+        val nx = (x / tw).coerceIn(0f, 1f); val ny = (y / th).coerceIn(0f, 1f)
+        // Bildschirm (hochkant) -> Sensor (quer)
+        val (sx, sy) = when (sensorOrientation) {
+            90 -> ny to (1 - nx)
+            270 -> (1 - ny) to nx
+            180 -> (1 - nx) to (1 - ny)
+            else -> nx to ny
+        }
+        val half = (min(act.width(), act.height()) * 0.08f).toInt()
+        val cx = (sx * act.width()).toInt(); val cy = (sy * act.height()).toInt()
+        val l = (cx - half).coerceIn(0, act.width() - 1); val t = (cy - half).coerceIn(0, act.height() - 1)
+        val r = (cx + half).coerceIn(l + 1, act.width()); val btm = (cy + half).coerceIn(t + 1, act.height())
+        tapRegion = MeteringRectangle(l, t, r - l, btm - t, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+        afAuto = true
+        assist.focusX = texture.x + x; assist.focusY = texture.y + y
+        assist.focusUntil = SystemClock.uptimeMillis() + 1500
+        assist.invalidate()
+        refreshParamRow()
+        // Fokus auslösen
+        val s = session ?: return; val d = device ?: return; val ps = previewSurface ?: return
+        if (job != null || recording) { startPreview(); return }
+        camHandler?.post {
+            try {
+                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                b.addTarget(ps); applyCommon(b, false)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                s.capture(b.build(), null, camHandler)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                if (!isManual()) b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                s.capture(b.build(), null, camHandler)
+                main.post { startPreview() }
+            } catch (e: Exception) { }
+        }
+    }
+
+    private fun clearTapFocus() {
+        tapRegion = null
+        startPreview()
+    }
+
     // ================================================================== Speichern
+    private fun saveBitmap(bmp: Bitmap, baseName: String) {
+        val uri = insertMedia("$baseName.jpg", "image/jpeg")
+        if (uri != null) {
+            contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, it) }
+            publish(uri)
+            val sc = 200f / max(bmp.width, bmp.height)
+            val t = Bitmap.createScaledBitmap(bmp, max(1, (bmp.width * sc).toInt()), max(1, (bmp.height * sc).toInt()), true)
+            main.post { thumb.setImageBitmap(t) }
+        }
+        bmp.recycle()
+    }
+
+    /** Original (ohne Drehung aufgenommen) mit EXIF-Drehung speichern */
+    private fun saveOriginalRotated(bytes: ByteArray, baseName: String) {
+        try {
+            val uri = insertMedia("${baseName}_Original.jpg", "image/jpeg") ?: return
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            try {
+                contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                    val ex = ExifInterface(pfd.fileDescriptor)
+                    ex.setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation(sensorOrientation).toString())
+                    ex.saveAttributes()
+                }
+            } catch (e: Exception) { }
+            publish(uri)
+        } catch (e: Exception) { }
+    }
+
     private fun stamp(ms: Long) = "DTM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date(ms))
 
     private fun insertMedia(name: String, mime: String): Uri? {
@@ -1136,11 +1563,24 @@ class MainActivity : Activity() {
     // ================================================================== Modus wechseln
     private fun setMode(m: Mode) {
         if (job != null || recording) return
-        if (!manualOk && m != Mode.AUTO && m != Mode.INTERVAL && m != Mode.VIDEO) {
+        if (!manualOk && needsManual(m)) {
             toast("Diese Kamera erlaubt keine manuelle Belichtung – andere Kamera in ⚙ wählen")
             return
         }
-        val sessionChange = (m == Mode.VIDEO) != (mode == Mode.VIDEO)
+        var sessionChange = (m == Mode.VIDEO) != (mode == Mode.VIDEO)
+        val old = mode
+        tapRegion = null
+        // Makro: Kamera mit kürzester Naheinstellung wählen, beim Verlassen zurück
+        if (m == Mode.MACRO && old != Mode.MACRO) {
+            var best = camIndex
+            for (i in cameraIds.indices) {
+                if (camFacing.getOrNull(i) == CameraCharacteristics.LENS_FACING_BACK &&
+                    (camMinFocus.getOrNull(i) ?: 0f) > (camMinFocus.getOrNull(best) ?: 0f) * 1.2f) best = i
+            }
+            if (best != camIndex) { prevCamIndex = camIndex; camIndex = best; sessionChange = true }
+        } else if (old == Mode.MACRO && m != Mode.MACRO && prevCamIndex in cameraIds.indices) {
+            camIndex = prevCamIndex; prevCamIndex = -1; sessionChange = true
+        }
         mode = m
         when (m) {
             Mode.STARS -> {
@@ -1171,6 +1611,14 @@ class MainActivity : Activity() {
                 if (expNs > frameNs()) expNs = frameNs() / 2
                 if (iso > 3200) iso = isoSteps[nearestIdxI(isoSteps, 400)]
             }
+            Mode.PORTRAIT -> {
+                afAuto = true
+                if (zoomMax >= 2f) zoom = 2f
+            }
+            Mode.LANDSCAPE -> { afAuto = true; zoom = 1f }
+            Mode.MACRO -> { afAuto = true; zoom = 1f }
+            Mode.PANORAMA -> { afAuto = true; zoom = 1f; timerS = 0 }
+            Mode.AUTO -> afAuto = true
             else -> {}
         }
         closePanel()
@@ -1192,7 +1640,10 @@ class MainActivity : Activity() {
             if (zoomMax > 1.01f) l.add(Param.ZOOM)
             return l
         }
+        if (m == Mode.PANORAMA) { l.add(Param.PANO); l.add(Param.EV); l.add(Param.WB); return l }
         if (isManual(m)) { l.add(Param.ISO); l.add(Param.TIME) } else l.add(Param.EV)
+        if (m == Mode.PORTRAIT) l.add(Param.BLUR)
+        if ((m == Mode.LANDSCAPE || m == Mode.AUTO) && manualOk) l.add(Param.HDR)
         if (minFocus > 0f) l.add(Param.FOCUS)
         l.add(Param.WB)
         if (m == Mode.STARS || m == Mode.TRAILS || m == Mode.LONG || m == Mode.INTERVAL) l.add(Param.FRAMES)
@@ -1215,6 +1666,9 @@ class MainActivity : Activity() {
         Param.VEXP -> if (videoManual) "MANUELL" else "AUTO"
         Param.RES -> videoLabel()
         Param.FPS -> "$fps"
+        Param.HDR -> if (hdrOn) "AN" else "AUS"
+        Param.BLUR -> "$blurStrength"
+        Param.PANO -> if (pano360) "360°" else "180°"
     }
 
     // Slider: Anzahl Schritte, aktueller Index, Setzen
@@ -1231,6 +1685,9 @@ class MainActivity : Activity() {
         Param.VEXP -> 2
         Param.RES -> videoSizes.size
         Param.FPS -> fpsOptions.size
+        Param.HDR -> 2
+        Param.BLUR -> 10
+        Param.PANO -> 2
     }
 
     private fun paramIndex(p: Param) = when (p) {
@@ -1246,6 +1703,9 @@ class MainActivity : Activity() {
         Param.VEXP -> if (videoManual) 1 else 0
         Param.RES -> videoResIndex
         Param.FPS -> nearestIdxI(fpsOptions, fps)
+        Param.HDR -> if (hdrOn) 1 else 0
+        Param.BLUR -> blurStrength - 1
+        Param.PANO -> if (pano360) 1 else 0
     }
 
     private fun setParamIndex(p: Param, i: Int) {
@@ -1265,11 +1725,16 @@ class MainActivity : Activity() {
                 main.removeCallbacks(reopenLater); main.postDelayed(reopenLater, 700)
             }
             Param.FPS -> { fps = fpsOptions[i]; if (expNs > frameNs()) expNs = frameNs() }
+            Param.HDR -> hdrOn = i == 1
+            Param.BLUR -> blurStrength = i + 1
+            Param.PANO -> pano360 = i == 1
         }
         updatePanelValue()
         refreshParamRow()
         updateInfo()
-        if (p != Param.FRAMES && p != Param.INTERVAL && p != Param.TIMER && p != Param.RES) startPreview()
+        if (p == Param.FOCUS) tapRegion = null
+        if (p != Param.FRAMES && p != Param.INTERVAL && p != Param.TIMER && p != Param.RES &&
+            p != Param.HDR && p != Param.BLUR && p != Param.PANO) startPreview()
     }
 
     // ================================================================== UI bauen
@@ -1334,6 +1799,7 @@ class MainActivity : Activity() {
         }
         top.addView(infoText); top.addView(hintText)
         root.addView(top, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        topBar = top
 
         // ---- Mitte: Countdown / Fortschritt
         bigText = TextView(this).apply {
@@ -1402,6 +1868,9 @@ class MainActivity : Activity() {
         bottom.addView(actions)
 
         root.addView(bottom, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        bottomBar = bottom
+        assist = AssistOverlay(this, texture, top, bottom)
+        root.addView(assist, 2, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
 
         // Doppeltipp auf Vorschau = Fokus ∞ (schnell für Sterne)
@@ -1410,9 +1879,33 @@ class MainActivity : Activity() {
                 if (minFocus > 0f) { afAuto = false; focusD = 0f; refreshAllUi(); startPreview(); toast("Fokus auf Unendlich") }
                 return true
             }
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean { closePanel(); return true }
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (openParam != null) closePanel()
+                else if (mode != Mode.PANORAMA && job == null) tapFocus(e.x, e.y)
+                return true
+            }
+            override fun onLongPress(e: MotionEvent) {
+                if (isManual() || pano != null) return
+                aeLock = !aeLock
+                assist.lockText = if (aeLock) "AE/AWB GESPERRT" else ""
+                assist.invalidate()
+                toast(if (aeLock) "Belichtung & Weißabgleich gesperrt" else "Sperre aufgehoben")
+                startPreview(); updateInfo()
+            }
         })
-        texture.setOnTouchListener { _, ev -> gd.onTouchEvent(ev); true }
+        val sgd = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                if (zoomMax <= 1.01f) return true
+                zoom = (zoom * d.scaleFactor).coerceIn(1f, zoomMax)
+                startPreview(); refreshParamRow(); updateInfo()
+                return true
+            }
+        })
+        texture.setOnTouchListener { _, ev ->
+            sgd.onTouchEvent(ev)
+            if (!sgd.isInProgress && ev.pointerCount == 1) gd.onTouchEvent(ev)
+            true
+        }
         refreshAllUi()
     }
 
@@ -1420,10 +1913,16 @@ class MainActivity : Activity() {
         val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         // Hochformat: Puffer ist quer, also Höhe = Breite * (lang/kurz)
         val longS = max(previewSize.width, previewSize.height); val shortS = min(previewSize.width, previewSize.height)
-        val h = (w.toLong() * longS / shortS).toInt()
-        val lp = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
-        texture.layoutParams = lp
-        grid.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
+        var vw = w
+        var h = (w.toLong() * longS / shortS).toInt()
+        val rh = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        if (fullscreen && h < rh) {
+            // Bildschirm ganz füllen (Ränder werden abgeschnitten)
+            val sc = rh.toFloat() / h
+            vw = (w * sc).toInt(); h = rh
+        }
+        texture.layoutParams = FrameLayout.LayoutParams(vw, h, Gravity.CENTER)
+        grid.layoutParams = FrameLayout.LayoutParams(vw, h, Gravity.CENTER)
     }
 
     private fun refreshAllUi() {
@@ -1431,7 +1930,7 @@ class MainActivity : Activity() {
             val on = m == mode
             v.background = chipBg(on)
             v.setTextColor(if (on) Color.BLACK else Color.WHITE)
-            v.alpha = if (manualOk || m == Mode.AUTO || m == Mode.INTERVAL || m == Mode.VIDEO) 1f else 0.35f
+            v.alpha = if (manualOk || !needsManual(m)) 1f else 0.35f
         }
         hintText.text = mode.hint + if (!manualOk) "\n⚠ Diese Kamera meldet keine manuelle Belichtung" else ""
         grid.visibility = if (showGrid) View.VISIBLE else View.GONE
@@ -1471,7 +1970,7 @@ class MainActivity : Activity() {
         panelAuto.visibility = if (autoAvail) View.VISIBLE else View.GONE
         panelAuto.text = if (p == Param.FOCUS) "AF" else "AUTO"
         panelAuto.setOnClickListener {
-            if (p == Param.FOCUS) afAuto = true else wbIndex = 0
+            if (p == Param.FOCUS) { afAuto = true; tapRegion = null } else wbIndex = 0
             panelSeek.progress = paramIndex(p)
             updatePanelValue(); refreshParamRow(); updateInfo(); startPreview(); savePrefs()
         }
@@ -1518,6 +2017,8 @@ class MainActivity : Activity() {
         }
         sb.append("\nFokus ${if (afAuto) "AF " + fmtFocus(liveFocus) else fmtFocus(focusD)} · WB ${wbLabel(wbIndex)}")
         if (zoom > 1.01f) sb.append(" · %.1f×".format(zoom))
+        if ((mode == Mode.LANDSCAPE || mode == Mode.AUTO) && hdrOn && manualOk) sb.append(" · HDR")
+        if (aeLock) sb.append(" · AE-L")
         if (saveRaw && rawReader != null) sb.append(" · RAW")
         if (mode != Mode.VIDEO) sb.append("\nmax. Belichtung: ${fmtTime(expRange.upper)} · ISO ${isoRange.lower}–${isoRange.upper}")
         infoText.text = sb.toString()
@@ -1547,7 +2048,7 @@ class MainActivity : Activity() {
 
     // ================================================================== Einstellungen
     private fun showSettings() {
-        if (job != null || recording) return
+        if (job != null || recording || pano != null) return
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(20), dpi(10), dpi(20), dpi(10)) }
         fun sw(title: String, value: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
             val s = Switch(this).apply {
@@ -1563,6 +2064,15 @@ class MainActivity : Activity() {
         sw("RAW (DNG) zusätzlich speichern" + if (!rawOk) " – nicht unterstützt" else "", saveRaw, rawOk) { saveRaw = it }
         sw("Volle Auflösung (sonst ca. 12 MP, besser bei Nacht)", fullRes) { fullRes = it; needReopen = true }
         sw("Raster (Drittel-Linien)", showGrid) { showGrid = it }
+        sw("Vollbild-Vorschau (ganzer Bildschirm)", fullscreen) { fullscreen = it; needReopen = true }
+        sw("Bildformat 16:9 (sonst 4:3 = volle Sensorfläche)", wide169) { wide169 = it; needReopen = true }
+
+        label("Profi-Hilfen")
+        sw("Fokus-Peaking (scharfe Kanten rot) – im Makro immer an", peakingOn) { peakingOn = it }
+        sw("Zebra (überbelichtete Stellen gelb)", zebraOn) { zebraOn = it }
+        sw("Histogramm", histOn) { histOn = it }
+        sw("Wasserwaage", levelOn) { levelOn = it }
+        sw("Bei Porträt/HDR auch Original speichern", keepOriginal) { keepOriginal = it }
         sw("Rotlicht-Nachtmodus (schont die Augen)", redMode) { redMode = it }
         sw("Taschenlampe", torch, flashOk) { torch = it }
         sw("Lautstärketaste = Auslöser", volumeShutter) { volumeShutter = it }
@@ -1611,6 +2121,9 @@ class MainActivity : Activity() {
                    "• Ist die max. Belichtung deiner Kamera kurz, nimm mehrere BILDER – sie werden gemittelt (wie eine lange Belichtung, aber weniger Rauschen)\n" +
                    "• 500er-Regel gegen Strich-Sterne: Weitwinkel ca. 15–20 s\n" +
                    "• LANGZEIT tagsüber: niedrige ISO, kurze Zeit, 20–60 Bilder\n" +
+                   "• Tippen = Fokus + Belichtung auf die Stelle, lange drücken = Belichtung sperren, 2 Finger = Zoom\n" +
+                   "• 360°: auslösen, langsam nach rechts drehen, den gelben Punkt in den Kreis bringen – Auslöser beendet früher\n" +
+                   "• Porträt erkennt Personen; HDR braucht ruhige Hand oder Stativ\n" +
                    "• Video: BELICHT. auf MANUELL = feste ISO/Zeit (Zeit max. 1/Bildrate); für flüssige Bewegung ca. 1/(2×fps)\n" +
                    "• Bilder: Pictures/DTM Sternenkamera · Videos: Movies/DTM Sternenkamera"
         })

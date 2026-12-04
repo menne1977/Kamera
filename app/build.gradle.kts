@@ -11,8 +11,8 @@ android {
         applicationId = "de.dtm.sternenkamera"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "2.0"
     }
 
     buildTypes {
@@ -31,4 +31,7 @@ android {
 }
 
 dependencies {
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.google.mlkit:vision-common:17.3.0")
+    implementation("com.google.android.gms:play-services-tasks:18.2.0")
 }
