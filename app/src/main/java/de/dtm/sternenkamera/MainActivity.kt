@@ -2499,7 +2499,7 @@ class MainActivity : Activity(), SensorEventListener {
                 if (zoomMax - zoomMin <= 0.01f) return true
                 val nz = zoom * d.scaleFactor
                 val nowMs = SystemClock.uptimeMillis()
-                if (mode != Mode.MACRO && !recording && job == null && pano == null && nowMs - lastLensSwitch > 1500 && !onMacro()) {
+                if (mode != Mode.MACRO && !recording && job == null && pano == null && nowMs - lastLensSwitch > 1500) {
                     if (!onUw() && uwCam >= 0 && zoomMin >= 0.99f && nz < 0.99f) { lastLensSwitch = nowMs; zoom = 1f; switchCam(uwCam); return true }
                     if (onUw() && mainCam >= 0 && nz > 1.9f) { lastLensSwitch = nowMs; zoom = 1f; switchCam(mainCam); return true }
                 }
