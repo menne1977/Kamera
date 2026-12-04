@@ -1646,7 +1646,17 @@ class MainActivity : Activity(), SensorEventListener {
                     for (t in exifTags) se.getAttribute(t)?.let { ex.setAttribute(t, it) }
                 } else {
                     val loc = lastLocation
-                    if (gpsOn && loc != null) ex.setLatLong(loc.latitude, loc.longitude)
+                    if (gpsOn && loc != null) {
+                        fun dms(v: Double): String {
+                            val x = abs(v); val d = x.toInt(); val mF = (x - d) * 60; val m = mF.toInt()
+                            val sec = ((mF - m) * 60 * 1000).roundToInt()
+                            return "$d/1,$m/1,$sec/1000"
+                        }
+                        ex.setAttribute(ExifInterface.TAG_GPS_LATITUDE, dms(loc.latitude))
+                        ex.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, if (loc.latitude >= 0) "N" else "S")
+                        ex.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, dms(loc.longitude))
+                        ex.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, if (loc.longitude >= 0) "E" else "W")
+                    }
                     ex.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                     ex.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
                 }
