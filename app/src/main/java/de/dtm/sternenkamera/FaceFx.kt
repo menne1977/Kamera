@@ -33,21 +33,22 @@ object FaceFx {
     fun apply(src: Bitmap, id: Int): Bitmap {
         val faces = detect(src)
         val out = if (src.isMutable) src else src.copy(Bitmap.Config.ARGB_8888, true).also { src.recycle() }
+        drawAll(Canvas(out), out.width, out.height, faces, id, true)
+        return out
+    }
+
+    fun drawAll(cv: Canvas, w: Int, h: Int, faces: List<Face>, id: Int, hint: Boolean) {
         if (faces.isEmpty()) {
-            // kein Gesicht: Hinweis-Look statt nichts
-            val cv = Canvas(out)
-            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 255, 255, 255); textSize = out.width / 14f; textAlign = Paint.Align.CENTER
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 255, 255, 255); textSize = w / 16f; textAlign = Paint.Align.CENTER
                 setShadowLayer(6f, 0f, 0f, Color.BLACK) }
-            cv.drawText("Kein Gesicht gefunden", out.width / 2f, out.height * 0.12f, p)
-            return out
+            cv.drawText(if (hint) "Kein Gesicht gefunden" else "Gesicht von vorn zeigen", w / 2f, h * 0.12f, p)
+            return
         }
-        val cv = Canvas(out)
         for (f in faces) {
             cv.save(); cv.rotate(f.angle, f.cx, f.cy)
             draw(cv, f, id)
             cv.restore()
         }
-        return out
     }
 
     private fun paint(c: Int, style: Paint.Style = Paint.Style.FILL, sw: Float = 0f) =

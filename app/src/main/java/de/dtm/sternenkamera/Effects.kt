@@ -17,10 +17,59 @@ object Fx {
 
     fun apply(src: Bitmap, id: Int): Bitmap {
         if (id <= 0) return src
+        if (needsFace(id)) return FaceFx.apply(src, id)
         val w = src.width; val h = src.height
-        if (needsFace(id)) return faceFx(src, id)
         val p = IntArray(w * h); src.getPixels(p, 0, w, 0, 0, w, h)
-        val o = when (id) {
+        val o = if (isGeo(id)) { val m = geoMap(id, w, h); IntArray(w * h) { val k = m[it]; if (k >= 0) p[k] else BLACK } } else compute(p, w, h, id)
+        if (w * h > 3_000_000) releaseMap()
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(o, 0, w, 0, 0, w, h)
+        if (out != src) src.recycle()
+        return out
+    }
+
+    @Synchronized private fun releaseMap() { mapCache = IntArray(0); mapKey = -1L }
+
+    /** rechenintensive Effekte: in Vorschau und Foto mit weniger Pixeln rechnen */
+    fun heavy(id: Int) = id in 15..19
+    fun isGeo(id: Int) = id in 1..5 || id in 8..14
+    private const val BLACK = 0xFF000000.toInt()
+
+    // Zuordnungstabelle für geometrische Effekte: einmal berechnen, dann nur noch nachschlagen
+    private var mapKey = -1L
+    private var mapCache = IntArray(0)
+    @Synchronized private fun geoMap(id: Int, w: Int, h: Int): IntArray {
+        val key = (id.toLong() shl 42) or (w.toLong() shl 21) or h.toLong()
+        if (key != mapKey || mapCache.size != w * h) {
+            mapCache = compute(IntArray(w * h) { it }, w, h, id)
+            mapKey = key
+        }
+        return mapCache
+    }
+
+    private var pBuf = IntArray(0)
+    private var oBuf = IntArray(0)
+
+    /** Vorschau: schreibt in das wiederverwendete Bitmap out (gleiche Größe wie src), src bleibt erhalten */
+    fun preview(src: Bitmap, id: Int, out: Bitmap, faces: List<FaceFx.Face>) {
+        val w = src.width; val h = src.height
+        if (needsFace(id)) {
+            val cv = Canvas(out); cv.drawBitmap(src, 0f, 0f, null)
+            FaceFx.drawAll(cv, out.width, out.height, faces, id, false)
+            return
+        }
+        if (pBuf.size != w * h) { pBuf = IntArray(w * h); oBuf = IntArray(w * h) }
+        src.getPixels(pBuf, 0, w, 0, 0, w, h)
+        if (isGeo(id)) {
+            val m = geoMap(id, w, h); val p = pBuf; val o = oBuf
+            for (i in 0 until w * h) { val k = m[i]; o[i] = if (k >= 0) p[k] else BLACK }
+            out.setPixels(o, 0, w, 0, 0, w, h)
+        } else {
+            out.setPixels(compute(pBuf, w, h, id), 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun compute(p: IntArray, w: Int, h: Int, id: Int): IntArray = when (id) {
             1 -> mirror(p, w, h, true, false)
             2 -> mirror(p, w, h, true, true)
             3 -> mirror(p, w, h, false, false)
@@ -46,12 +95,7 @@ object Fx {
             23 -> thermal(p, w, h)
             24 -> xray(p, w, h)
             25 -> poster(p, w, h)
-            else -> p
-        }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(o, 0, w, 0, 0, w, h)
-        if (out != src) src.recycle()
-        return out
+        else -> p
     }
 
     private fun lum(c: Int) = (((c shr 16) and 255) * 77 + ((c shr 8) and 255) * 150 + (c and 255) * 29) shr 8
@@ -285,5 +329,4 @@ object Fx {
     private fun poster(p: IntArray, w: Int, h: Int): IntArray =
         IntArray(w * h) { val c = p[it]; rgb(quant(c shr 16 and 255, 4), quant(c shr 8 and 255, 4), quant(c and 255, 4)) }
 
-    private fun faceFx(src: Bitmap, id: Int): Bitmap = FaceFx.apply(src, id)
 }

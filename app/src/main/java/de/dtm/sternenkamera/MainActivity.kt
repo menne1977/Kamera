@@ -250,6 +250,16 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var fxView: ImageView
     private lateinit var quadView: QuadView
     @Volatile private var fxBusy = false
+    @Volatile private var resumed = false
+    @Volatile private var camGen = 0
+    private var reopenTries = 0
+    private var fxThread: HandlerThread? = null
+    private var fxHandler: Handler? = null
+    private var fxIn: Bitmap? = null
+    private val fxOut = arrayOfNulls<Bitmap>(2)
+    private var fxFlip = 0
+    @Volatile private var fxFaces: List<FaceFx.Face> = emptyList()
+    private var fxFaceMs = 0L
     @Volatile private var scanBusy = false
     @Volatile private var scanQuad: FloatArray? = null
     @Volatile private var pitchRate = 0.0
@@ -321,6 +331,7 @@ class MainActivity : Activity(), SensorEventListener {
         findCameras()
         sound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
         buildUi()
+        startThreads()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 1)
         }
@@ -340,7 +351,9 @@ class MainActivity : Activity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         startThreads()
+        fxBusy = false; scanBusy = false; anaBusy = false; reopenTries = 0
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         sensorManager?.let { sm ->
             val rv = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -364,14 +377,16 @@ class MainActivity : Activity(), SensorEventListener {
         job = null
         countdown = 0
         main.removeCallbacksAndMessages(null)
+        resumed = false
         closeCamera()
-        stopThreads()
+        if (::fxView.isInitialized) { fxView.visibility = View.GONE; fxView.setImageDrawable(null) }
         savePrefs()
         super.onPause()
     }
 
     override fun onDestroy() {
         sound?.release(); sound = null
+        stopThreads()
         super.onDestroy()
     }
 
@@ -414,6 +429,9 @@ class MainActivity : Activity(), SensorEventListener {
         if (anaThread == null) {
             anaThread = HandlerThread("analyse").also { it.start(); anaHandler = Handler(it.looper) }
         }
+        if (fxThread == null) {
+            fxThread = HandlerThread("effekte").also { it.start(); fxHandler = Handler(it.looper) }
+        }
         if (procThread == null) {
             procThread = HandlerThread("verarbeitung").also { it.start(); procHandler = Handler(it.looper) }
         }
@@ -422,6 +440,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun stopThreads() {
         camThread?.quitSafely(); camThread = null; camHandler = null
         anaThread?.quitSafely(); anaThread = null; anaHandler = null; anaBusy = false
+        fxThread?.quitSafely(); fxThread = null; fxHandler = null; fxBusy = false
         // Verarbeitung darf noch fertig speichern
         procThread?.quitSafely(); procThread = null; procHandler = null
     }
@@ -603,7 +622,8 @@ class MainActivity : Activity(), SensorEventListener {
     // ================================================================== Kamera öffnen
     private fun openCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-        if (device != null || opening || cameraIds.isEmpty()) return
+        if (!resumed || device != null || opening || cameraIds.isEmpty()) return
+        val gen = camGen
         val h = camHandler ?: return
         opening = true
         val id = cameraIds[camIndex]
@@ -689,11 +709,21 @@ class MainActivity : Activity(), SensorEventListener {
             }
             main.post { layoutTexture(); refreshAllUi() }
             cm.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) { opening = false; device = d; createSession() }
-                override fun onDisconnected(d: CameraDevice) { opening = false; d.close(); device = null }
+                override fun onOpened(d: CameraDevice) {
+                    if (gen != camGen || !resumed) { try { d.close() } catch (e: Exception) { }; return }
+                    opening = false; device = d; reopenTries = 0; createSession()
+                }
+                override fun onDisconnected(d: CameraDevice) {
+                    try { d.close() } catch (e: Exception) { }
+                    if (gen != camGen) return
+                    opening = false; device = null; session = null
+                    retryOpen()
+                }
                 override fun onError(d: CameraDevice, error: Int) {
-                    opening = false; d.close(); device = null
-                    main.post { toast("Kamera-Fehler $error") }
+                    try { d.close() } catch (e: Exception) { }
+                    if (gen != camGen) return
+                    opening = false; device = null; session = null
+                    if (!retryOpen()) main.post { toast("Kamera-Fehler $error – App neu starten") }
                 }
             }, h)
         } catch (e: Exception) {
@@ -703,6 +733,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun closeCamera() {
+        camGen++
         try { session?.close() } catch (e: Exception) { }
         session = null
         try { device?.close() } catch (e: Exception) { }
@@ -712,6 +743,14 @@ class MainActivity : Activity(), SensorEventListener {
         previewSurface?.release(); previewSurface = null
         videoSurface?.release(); videoSurface = null
         opening = false
+    }
+
+    /** nach Kamera-Fehler bis zu 3× neu öffnen */
+    private fun retryOpen(): Boolean {
+        if (!resumed || reopenTries >= 3) return false
+        reopenTries++
+        main.postDelayed({ if (resumed && device == null) { closeCamera(); openCamera() } }, 600L * reopenTries)
+        return true
     }
 
     private fun reopenCamera() {
@@ -732,10 +771,12 @@ class MainActivity : Activity(), SensorEventListener {
         else arrayListOf(ps, jpegReader!!.surface).also { o -> rawReader?.let { o.add(it.surface) } }
         val cb = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
+                    if (device !== d || !resumed) { try { s.close() } catch (e: Exception) { }; return }
                     session = s
                     startPreview()
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
+                    if (device !== d) return
                     if (maxResMode && !isVid()) {
                         maxResFailed = true
                         main.post { toast("50 MP hier nicht möglich – höchste normale Auflösung"); reopenCamera() }
@@ -1283,15 +1324,23 @@ class MainActivity : Activity(), SensorEventListener {
                 done.run()
             }
         } else if (ph != null) {
-            ph.post(done) // nach dem Speichern
+            done.run() // Speichern läuft im Hintergrund weiter
         } else done.run()
     }
 
 
     // ================================================================== Erweiterungen: Berechnen & Speichern
     private fun applyFx(b: Bitmap): Bitmap {
-        if (fxIdx <= 0 || b.width.toLong() * b.height > 16_000_000L) return b
-        return try { Fx.apply(b, fxIdx) } catch (e: OutOfMemoryError) { b }
+        if (fxIdx <= 0) return b
+        val limit = if (Fx.heavy(fxIdx)) 3_000_000L else 12_000_000L
+        var src = b
+        val px = b.width.toLong() * b.height
+        if (px > limit) {
+            val k = sqrt(limit.toDouble() / px)
+            src = Bitmap.createScaledBitmap(b, max(2, (b.width * k).toInt()), max(2, (b.height * k).toInt()), true)
+            if (src != b) b.recycle()
+        }
+        return try { Fx.apply(src, fxIdx) } catch (e: OutOfMemoryError) { src }
     }
 
     private fun thumbFrom(bmp: Bitmap) {
@@ -1769,23 +1818,44 @@ class MainActivity : Activity(), SensorEventListener {
 
     private val fxTick = object : Runnable {
         override fun run() {
-            main.postDelayed(this, 170)
-            val want = fxIdx > 0 && !isVid() && pano == null && job == null && !recording && texture.isAvailable && mode != Mode.SCAN
+            main.postDelayed(this, 30)
+            val want = resumed && fxIdx > 0 && !isVid() && pano == null && job == null && !recording &&
+                    texture.isAvailable && mode != Mode.SCAN && session != null
             if (!want) { if (fxView.visibility != View.GONE) fxView.visibility = View.GONE; return }
             if (fxBusy) return
-            val h = anaHandler ?: return
+            val h = fxHandler ?: return
             val tw = texture.width; val th = texture.height
             if (tw <= 0 || th <= 0) return
-            val aw = if (FaceFx.let { Fx.needsFace(fxIdx) }) 300 else 260
-            val ah = (aw.toLong() * th / tw).toInt().coerceAtLeast(1)
-            val bmp = try { texture.getBitmap(aw, ah) } catch (e: Exception) { null } ?: return
-            fxBusy = true
             val id = fxIdx
+            val aw = when { Fx.heavy(id) -> 200; Fx.needsFace(id) -> 360; else -> 320 }
+            val ah = (aw.toLong() * th / tw).toInt().coerceAtLeast(2)
+            var inp = fxIn
+            if (inp == null || inp.width != aw || inp.height != ah) {
+                inp = Bitmap.createBitmap(aw, ah, Bitmap.Config.ARGB_8888); fxIn = inp
+                fxOut[0] = Bitmap.createBitmap(aw, ah, Bitmap.Config.ARGB_8888)
+                fxOut[1] = Bitmap.createBitmap(aw, ah, Bitmap.Config.ARGB_8888)
+            }
+            try { texture.getBitmap(inp) } catch (e: Exception) { return }
+            val out = fxOut[fxFlip] ?: return
+            val src = inp
+            fxBusy = true
             h.post {
+                var ok = false
                 try {
-                    val r = Fx.apply(bmp, id)
-                    main.post { fxView.setImageBitmap(r); applyFxLook(); fxView.visibility = View.VISIBLE }
-                } catch (e: Throwable) { } finally { fxBusy = false }
+                    if (Fx.needsFace(id)) {
+                        val now = SystemClock.uptimeMillis()
+                        if (now - fxFaceMs > 300) { fxFaces = FaceFx.detect(src); fxFaceMs = now }
+                    }
+                    Fx.preview(src, id, out, fxFaces)
+                    ok = true
+                } catch (e: Throwable) { }
+                main.post {
+                    if (ok && resumed && fxIdx == id) {
+                        fxView.setImageBitmap(out); applyFxLook(); fxView.visibility = View.VISIBLE
+                        fxFlip = 1 - fxFlip
+                    }
+                    fxBusy = false
+                }
             }
         }
     }
