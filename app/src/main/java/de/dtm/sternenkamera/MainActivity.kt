@@ -2095,16 +2095,33 @@ class MainActivity : Activity(), SensorEventListener {
         box.addView(nrGroup)
 
         label("JPEG-Qualität")
-        val qText = TextView(this).apply { text = "$jpegQuality %" }
+        val qText = TextView(this).apply {
+            text = "$jpegQuality %"; textSize = 18f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+        }
         val qSeek = SeekBar(this).apply {
             max = 50; progress = jpegQuality - 50
+            setPadding(dpi(16), dpi(12), dpi(16), dpi(12))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, v: Int, f: Boolean) { jpegQuality = 50 + v; qText.text = "$jpegQuality %" }
-                override fun onStartTrackingTouch(sb: SeekBar) {}
-                override fun onStopTrackingTouch(sb: SeekBar) {}
+                override fun onStartTrackingTouch(sb: SeekBar) { sb.parent?.requestDisallowInterceptTouchEvent(true) }
+                override fun onStopTrackingTouch(sb: SeekBar) { savePrefs() }
             })
         }
-        box.addView(qText); box.addView(qSeek)
+        fun setQ(v: Int) { jpegQuality = v.coerceIn(50, 100); qSeek.progress = jpegQuality - 50; qText.text = "$jpegQuality %"; savePrefs() }
+        val qRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val qMinus = Button(this).apply { text = "−"; textSize = 20f; setOnClickListener { setQ(jpegQuality - 1) } }
+        val qPlus = Button(this).apply { text = "+"; textSize = 20f; setOnClickListener { setQ(jpegQuality + 1) } }
+        qRow.addView(qMinus, LinearLayout.LayoutParams(dpi(56), dpi(48)))
+        qRow.addView(qText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        qRow.addView(qPlus, LinearLayout.LayoutParams(dpi(56), dpi(48)))
+        box.addView(qRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(qSeek, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val qPresets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (v in intArrayOf(80, 90, 95, 100)) {
+            qPresets.addView(Button(this).apply { text = "$v"; setOnClickListener { setQ(v) } },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        box.addView(qPresets, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         label("Kamera / Objektiv")
         val camGroup = RadioGroup(this)
