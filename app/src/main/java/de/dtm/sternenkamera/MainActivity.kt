@@ -53,19 +53,33 @@ class MainActivity : Activity(), SensorEventListener {
         LANDSCAPE("LANDSCHAFT", "HDR: 3 Belichtungen werden verschmolzen – Himmel und Schatten mit Zeichnung. Ruhig halten"),
         MACRO("MAKRO", "Nah ran (ca. 3–10 cm). Kamera mit kürzester Naheinstellung wird gewählt, rote Punkte = scharf"),
         PANORAMA("360°", "Auslösen, dann langsam nach rechts drehen – Punkt in den Kreis bringen, Bilder kommen automatisch"),
+        NIGHT("NACHT", "Bildstabilisator: 6 Bilder aus der Hand werden ausgerichtet und verrechnet – scharf und rauscharm bei wenig Licht"),
+        FUN("SPASS", "Effekt wählen (EFFEKT): Alien, Katze, Hund, Spiegel, Kaleidoskop, Tunnel, Cartoon, Gemälde … live in der Vorschau"),
+        ULTRA("ULTRA-RES", "6 Bilder aus der Hand → doppelte Pixelzahl mit mehr Details. Ruhig halten, nicht bewegte Motive"),
+        SCAN("SCANNER", "Blatt flach legen und draufhalten: Rahmen wird erkannt, Ergebnis als entzerrtes PDF + JPG (Download/DTM Scans)"),
+        BOOTH("KABINE", "Fotokabine: 4 Bilder hintereinander (Pose wechseln!), als Streifen oder 2×2 – Layout unter LAYOUT"),
+        MULTI("MEHRFACH", "Mehrfachbelichtung: 2–5 Bilder werden überlagert, zwischen den Bildern ca. 3 s zum Umstellen"),
+        SPORT("SPORT", "Bewegung einfrieren: sehr kurze Zeit (STOPP) bei automatisch erhöhter ISO, Serienbilder"),
         MANUAL("MANUELL", "Alles von Hand: ISO, Verschlusszeit, Fokus, Weißabgleich"),
         STARS("STERNE", "Stativ! Fokus ∞, hohe ISO, lange Belichtung. Mehrere Bilder = weniger Rauschen"),
         TRAILS("STERNSPUREN", "Viele Bilder werden aufgehellt übereinandergelegt → Sternspuren / Lichtspuren"),
         LONG("LANGZEIT", "Tagsüber: viele Bilder gemittelt = wie ND-Filter (Wasser weich, Leute verschwinden)"),
         INTERVAL("INTERVALL", "Zeitraffer: Bilder in festem Abstand einzeln speichern"),
-        VIDEO("VIDEO", "Video: Auflösung, Bildrate, Belichtung Auto oder Manuell, Ton, Stabilisierung")
+        TIMELAPSE("ZEITRAFFER", "Zeitraffer-VIDEO: Bilder im Abstand (ABSTAND) aufnehmen, am Ende als MP4 zusammengesetzt – Stativ!"),
+        VIDEO("VIDEO", "Video: Auflösung, Bildrate, Belichtung Auto oder Manuell, Ton, Stabilisierung"),
+        SLOWMO("ZEITLUPE", "Zeitlupe: höchste Bildrate der Kamera (60/120 fps), danach auf FAKTOR gedehnt, ohne Ton")
     }
+
+    fun isVid(m: Mode = mode) = m == Mode.VIDEO || m == Mode.SLOWMO
+    private var slowFps = 30
+    private fun vfps() = if (mode == Mode.SLOWMO) slowFps else fps
 
     private enum class Param(val title: String) {
         ISO("ISO"), TIME("ZEIT"), FOCUS("FOKUS"), WB("WB"), EV("EV"),
         FRAMES("BILDER"), INTERVAL("ABSTAND"), TIMER("TIMER"), ZOOM("ZOOM"),
         VEXP("BELICHT."), RES("AUFLÖSUNG"), FPS("FPS"),
-        HDR("HDR"), BLUR("UNSCHÄRFE"), PANO("PANORAMA"), FILTER("FILTER"), BURST("SERIE")
+        HDR("HDR"), BLUR("UNSCHÄRFE"), PANO("PANORAMA"), FILTER("FILTER"), BURST("SERIE"),
+        FX("EFFEKT"), PANDIR("RICHTUNG"), SLOWF("FAKTOR"), LAPSE("RAFFER"), SCANM("SCAN"), BOOTHL("LAYOUT"), CLEAR("KLAR-ZOOM"), FREEZE("STOPP")
     }
 
     // ------------------------------------------------------------------ Kamera
@@ -209,7 +223,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var lastSensorMs = 0L
     private var yawRate = 0.0
 
-    private inner class Pano(val targets: List<Double>, val full: Boolean) {
+    private inner class Pano(val targets: List<Double>, val full: Boolean, val dir: Int = 0) {
         val frames = ArrayList<Processing.PanoFrame>()
         var yaw0 = 0.0
         var pitch0 = 0.0
@@ -221,6 +235,25 @@ class MainActivity : Activity(), SensorEventListener {
         var finished = false
     }
     @Volatile private var pano: Pano? = null
+
+    // Erweiterungen
+    private var fxIdx = 0
+    private var panDir = 0
+    private var slowFactor = 4
+    private var lapseFps = 24
+    private var scanMode = 0
+    private var boothLayout = 0
+    private var clearZoom = true
+    private var freezeIdx = 2
+    private val freezeSteps = listOf(250, 500, 1000, 2000, 4000)
+    private var lastLensSwitch = 0L
+    private lateinit var fxView: ImageView
+    private lateinit var quadView: QuadView
+    @Volatile private var fxBusy = false
+    @Volatile private var scanBusy = false
+    @Volatile private var scanQuad: FloatArray? = null
+    @Volatile private var pitchRate = 0.0
+    private var lastPitchMs = 0L
 
     // Weißabgleich-Referenz (Tageslicht) für Kelvin
     private var refGains: RggbChannelVector? = null
@@ -249,6 +282,7 @@ class MainActivity : Activity(), SensorEventListener {
         var rawImage: Image? = null
         var rawDone = !wantRaw
         var jpegDone = false
+        var gapMs = 0L
     }
 
     @Volatile private var job: Job? = null
@@ -313,6 +347,8 @@ class MainActivity : Activity(), SensorEventListener {
             if (rv != null) sm.registerListener(this, rv, SensorManager.SENSOR_DELAY_GAME)
         }
         main.postDelayed(analysisTick, 500)
+        main.postDelayed(fxTick, 700)
+        main.postDelayed(scanTick, 900)
         startLocation()
         applyRedMode()
         hideSystemBars()
@@ -453,6 +489,9 @@ class MainActivity : Activity(), SensorEventListener {
         burst = prefs.getInt("burst", 1)
         gpsOn = prefs.getBoolean("gps", false)
         edgeIdx = prefs.getInt("edge", 1)
+        fxIdx = prefs.getInt("fx", 0).coerceIn(0, Fx.names.size - 1); panDir = prefs.getInt("pandir", 0)
+        slowFactor = prefs.getInt("slowf", 4); lapseFps = prefs.getInt("lapsefps", 24); scanMode = prefs.getInt("scanm", 0)
+        boothLayout = prefs.getInt("boothl", 0); clearZoom = prefs.getBoolean("clear", true); freezeIdx = prefs.getInt("freeze", 2).coerceIn(0, 4)
         if (prefs.getInt("ver", 0) < 3) fullscreen = true   // Edge 60: 20:9-Display ganz nutzen
     }
 
@@ -474,7 +513,8 @@ class MainActivity : Activity(), SensorEventListener {
             .putInt("warm", warmK).putBoolean("vig", vignetteOn).putBoolean("grain", grainOn)
             .putInt("fmt", formatIdx).putInt("gridt", gridType).putBoolean("snd", shutterSound)
             .putBoolean("volzoom", volZoom).putInt("burst", burst).putBoolean("gps", gpsOn)
-            .putInt("edge", edgeIdx).putInt("ver", 3)
+            .putInt("edge", edgeIdx).putInt("ver", 3).putInt("fx", fxIdx).putInt("pandir", panDir).putInt("slowf", slowFactor)
+            .putInt("lapsefps", lapseFps).putInt("scanm", scanMode).putInt("boothl", boothLayout).putBoolean("clear", clearZoom).putInt("freeze", freezeIdx)
             .apply()
     }
 
@@ -606,13 +646,14 @@ class MainActivity : Activity(), SensorEventListener {
             val vSize = videoSizes.getOrNull(videoResIndex)
             if (vSize != null) {
                 val minDur = try { map.getOutputMinFrameDuration(MediaRecorder::class.java, vSize) } catch (e: Exception) { 0L }
-                val opts = listOf(24, 25, 30, 60).filter { f ->
+                val opts = listOf(24, 25, 30, 60, 90, 120, 240).filter { f ->
                     fpsRanges.any { it.upper == f } && (minDur <= 0L || minDur <= 1_000_000_000L / f + 100_000L)
                 }
                 fpsOptions = opts.ifEmpty { listOf(30) }
+                slowFps = fpsOptions.maxOrNull() ?: 30
                 if (fps !in fpsOptions) fps = if (30 in fpsOptions) 30 else fpsOptions.last()
             }
-            val videoNow = mode == Mode.VIDEO && vSize != null
+            val videoNow = isVid() && vSize != null
             val pAspect = if (videoNow) vSize!!.width.toFloat() / vSize.height else aspect
 
             val prevSizes = map.getOutputSizes(SurfaceTexture::class.java)
@@ -687,7 +728,7 @@ class MainActivity : Activity(), SensorEventListener {
         val ps = Surface(st)
         previewSurface = ps
         val vsurf = videoSurface
-        val outs = if (mode == Mode.VIDEO && vsurf != null) arrayListOf(ps, vsurf)
+        val outs = if (isVid() && vsurf != null) arrayListOf(ps, vsurf)
         else arrayListOf(ps, jpegReader!!.surface).also { o -> rawReader?.let { o.add(it.surface) } }
         val cb = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
@@ -695,10 +736,10 @@ class MainActivity : Activity(), SensorEventListener {
                     startPreview()
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    if (maxResMode && mode != Mode.VIDEO) {
+                    if (maxResMode && !isVid()) {
                         maxResFailed = true
                         main.post { toast("50 MP hier nicht möglich – höchste normale Auflösung"); reopenCamera() }
-                    } else if (rawReader != null && mode != Mode.VIDEO) {
+                    } else if (rawReader != null && !isVid()) {
                         // manche Kameras schaffen RAW + JPEG + Vorschau nicht gleichzeitig
                         rawReader?.close(); rawReader = null; rawOk = false
                         createSession()
@@ -706,7 +747,7 @@ class MainActivity : Activity(), SensorEventListener {
                 }
             }
         try {
-            if (maxResMode && mode != Mode.VIDEO && Build.VERSION.SDK_INT >= 31) {
+            if (maxResMode && !isVid() && Build.VERSION.SDK_INT >= 31) {
                 val cfgs = outs.map { OutputConfiguration(it) }
                 cfgs[1].addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
                 d.createCaptureSessionByOutputConfigurations(cfgs, cb, camHandler)
@@ -720,19 +761,19 @@ class MainActivity : Activity(), SensorEventListener {
     // ================================================================== Anfragen bauen
     private fun isManual(m: Mode = mode) = manualOk && when (m) {
         Mode.MANUAL, Mode.STARS, Mode.TRAILS, Mode.LONG, Mode.INTERVAL -> true
-        Mode.VIDEO -> videoManual
+        Mode.VIDEO, Mode.SLOWMO -> videoManual
         else -> false
     }
     private fun needsManual(m: Mode) = m == Mode.MANUAL || m == Mode.STARS || m == Mode.TRAILS || m == Mode.LONG
-    private fun frameNs() = 1_000_000_000L / max(1, fps)
+    private fun frameNs() = 1_000_000_000L / max(1, vfps())
     private fun curTimeSteps(): List<Long> =
-        if (mode == Mode.VIDEO) timeSteps.filter { it <= frameNs() }.ifEmpty { listOf(frameNs()) } else timeSteps
+        if (isVid()) timeSteps.filter { it <= frameNs() }.ifEmpty { listOf(frameNs()) } else timeSteps
 
     private fun applyCommon(b: CaptureRequest.Builder, still: Boolean) {
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        val video = mode == Mode.VIDEO
+        val video = isVid()
         if (video) {
-            fpsRanges.firstOrNull { it.lower == fps && it.upper == fps }
+            fpsRanges.firstOrNull { it.lower == vfps() && it.upper == vfps() }
                 ?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
         if (isManual() && video) {
@@ -953,17 +994,31 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun startJob() {
         countdown = 0
-        if (mode == Mode.VIDEO) { startRecording(); return }
+        if (isVid()) { startRecording(); return }
         if (mode == Mode.PANORAMA) { startPano(); return }
         val s = session ?: return
         val m = mode
         // kind: 0 normal, 1 Porträt, 2 HDR
         val kind = when {
             m == Mode.PORTRAIT -> 1
+            m == Mode.BOOTH -> 3
+            m == Mode.ULTRA -> 4
+            m == Mode.MULTI -> 5
+            m == Mode.NIGHT -> 6
+            m == Mode.SCAN -> 7
+            m == Mode.TIMELAPSE -> 8
+            m == Mode.SPORT -> if (manualOk && liveExp > 0) 9 else 0
+            (m == Mode.AUTO || m == Mode.LANDSCAPE) && clearZoom && zoom >= 1.9f -> 6
             (m == Mode.LANDSCAPE || m == Mode.AUTO) && hdrOn && manualOk && liveExp > 0 -> 2
             else -> 0
         }
-        val total = if (kind == 2) 3 else when (m) {
+        val total = if (kind == 2) 3 else if (kind == 6 && (m == Mode.AUTO || m == Mode.LANDSCAPE)) 5 else when (m) {
+            Mode.NIGHT, Mode.ULTRA -> 6
+            Mode.SCAN, Mode.FUN, Mode.SLOWMO -> 1
+            Mode.BOOTH -> 4
+            Mode.MULTI -> frames.coerceIn(2, 5)
+            Mode.SPORT -> burst
+            Mode.TIMELAPSE -> frames
             Mode.AUTO, Mode.MANUAL, Mode.MACRO -> burst
             Mode.PORTRAIT, Mode.LANDSCAPE, Mode.PANORAMA -> 1
             Mode.STARS -> frames
@@ -977,8 +1032,10 @@ class MainActivity : Activity(), SensorEventListener {
             else -> null
         }
         val wantRaw = saveRaw && rawReader != null && total == 1 && kind == 0
-        val j = Job(m, total, stack, wantRaw, kind, if (kind > 0) ArrayList() else null)
+        val j = Job(m, total, stack, wantRaw, kind, if (kind in 1..7) ArrayList() else null)
         j.baseExp = liveExp; j.baseIso = liveIso
+        j.gapMs = when (m) { Mode.BOOTH -> 2600L; Mode.MULTI -> 3500L; else -> 0L }
+        if (kind == 8) { lapseDir().listFiles()?.forEach { it.delete() } }
         j.startMs = SystemClock.uptimeMillis()
         j.startWall = System.currentTimeMillis()
         job = j
@@ -1005,6 +1062,15 @@ class MainActivity : Activity(), SensorEventListener {
             if (e > expRange.upper) { isoV = (isoV * e.toDouble() / expRange.upper).toInt(); e = expRange.upper }
             e = e.coerceIn(expRange.lower, expRange.upper)
             isoV = isoV.coerceIn(isoRange.lower, isoRange.upper)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, e)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, e)
+        }
+        if (j.kind == 9) {
+            val prod = j.baseExp.toDouble() * j.baseIso
+            val e = (1_000_000_000.0 / freezeSteps[freezeIdx]).toLong().coerceIn(expRange.lower, expRange.upper)
+            val isoV = (prod / e).toInt().coerceIn(isoRange.lower, isoRange.upper)
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, e)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
@@ -1058,7 +1124,10 @@ class MainActivity : Activity(), SensorEventListener {
         j.received++
         val st = j.stack
         val col = j.collect
-        if (col != null) {
+        if (j.kind == 8) {
+            val idx = j.received
+            procHandler?.post { saveLapseFrame(bytes, idx) }
+        } else if (col != null) {
             col.add(bytes)
         } else if (st != null) {
             procHandler?.post { st.add(bytes) }
@@ -1079,7 +1148,7 @@ class MainActivity : Activity(), SensorEventListener {
             if (j.jpegDone && j.rawDone) finishJob(j)
             return
         }
-        if (j.m == Mode.INTERVAL && !j.cancelled && j.taken < j.total) {
+        if ((j.m == Mode.INTERVAL || j.m == Mode.TIMELAPSE) && !j.cancelled && j.taken < j.total) {
             val due = j.startMs + j.taken.toLong() * intervalS * 1000L
             val wait = max(0L, due - SystemClock.uptimeMillis())
             if (wait > 1500) {
@@ -1092,6 +1161,14 @@ class MainActivity : Activity(), SensorEventListener {
                     captureNext(j)
                 }
             }, wait)
+        } else if (j.gapMs > 0 && !j.cancelled && j.taken < j.total) {
+            startPreviewDuringJob()
+            camHandler?.postDelayed({
+                if (job === j) {
+                    try { session?.stopRepeating() } catch (e: Exception) { }
+                    captureNext(j)
+                }
+            }, j.gapMs)
         } else captureNext(j)
     }
 
@@ -1160,7 +1237,21 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
         val col = j.collect
-        if (col != null && ph != null) {
+        if (j.kind == 8 && ph != null) {
+            main.post { setBig("Zeitraffer-Video wird erstellt …") }
+            ph.post {
+                try { finishLapse() } catch (e: Exception) { main.post { toast("Zeitraffer-Fehler: ${e.message}") } }
+                done.run()
+            }
+        } else if (col != null && ph != null && j.kind >= 3) {
+            main.post { setBig("Wird berechnet …") }
+            ph.post {
+                try { if (col.isNotEmpty()) processExtra(j, col) }
+                catch (e: OutOfMemoryError) { main.post { toast("Zu wenig Speicher") } }
+                catch (e: Exception) { main.post { toast("Fehler: ${e.message}") } }
+                done.run()
+            }
+        } else if (col != null && ph != null) {
             main.post { setBig(if (j.kind == 1) "Porträt wird berechnet …" else "HDR wird berechnet …") }
             ph.post {
                 try {
@@ -1196,6 +1287,142 @@ class MainActivity : Activity(), SensorEventListener {
         } else done.run()
     }
 
+
+    // ================================================================== Erweiterungen: Berechnen & Speichern
+    private fun applyFx(b: Bitmap): Bitmap {
+        if (fxIdx <= 0 || b.width.toLong() * b.height > 16_000_000L) return b
+        return try { Fx.apply(b, fxIdx) } catch (e: OutOfMemoryError) { b }
+    }
+
+    private fun thumbFrom(bmp: Bitmap) {
+        val sc = 200f / max(bmp.width, bmp.height)
+        val t = Bitmap.createScaledBitmap(bmp, max(1, (bmp.width * sc).toInt()), max(1, (bmp.height * sc).toInt()), true)
+        main.post { thumb.setImageBitmap(t) }
+    }
+
+    private fun processExtra(j: Job, col: ArrayList<ByteArray>) {
+        val base = stamp(j.startWall)
+        when (j.kind) {
+            3 -> {
+                val shots = ArrayList<Bitmap>()
+                for (b in col) {
+                    val d = Processing.decodeRotated(b, sensorOrientation, 2_500_000) ?: continue
+                    shots.add(Processing.stylize(applyFx(d), currentLook(), vignetteOn, grainOn, 0f))
+                }
+                if (shots.size < 2) { main.post { toast("Zu wenig Bilder") }; return }
+                val cap = "DTM Kabine · " + SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).format(Date(j.startWall))
+                val bmp = Scan.booth(shots, boothLayout, cap)
+                shots.forEach { it.recycle() }
+                saveBitmap(bmp, "${base}_Kabine", false, false)
+            }
+            4 -> SuperRes.merge(col, sensorOrientation, 2, 2400, 0.55f)?.let { saveBitmap(it, "${base}_UltraRes") }
+                ?: main.post { toast("Berechnung nicht möglich") }
+            5 -> {
+                val st = Stacker(lighten = false)
+                for (b in col) st.add(b)
+                st.result(sensorOrientation)?.let { saveBitmap(it, "${base}_Mehrfach") }
+            }
+            6 -> SuperRes.merge(col, sensorOrientation, 1, 3200, 0.6f)?.let { saveBitmap(it, "${base}_Klar") }
+                ?: main.post { toast("Berechnung nicht möglich") }
+            7 -> {
+                val src = Processing.decodeRotated(col[0], sensorOrientation, 12_000_000) ?: return
+                val q = Scan.detectQuad(src) ?: scanQuad
+                val out = Scan.process(src, q, scanMode)
+                saveScan(out, q != null)
+                out.recycle()
+            }
+        }
+    }
+
+    private fun saveScan(bmp: Bitmap, found: Boolean) {
+        val base = stamp(System.currentTimeMillis()) + "_Scan"
+        insertMedia("$base.jpg", "image/jpeg")?.let { u ->
+            contentResolver.openOutputStream(u)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            publish(u)
+        }
+        try {
+            val v = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, "$base.pdf")
+                put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                put(MediaStore.Downloads.RELATIVE_PATH, "Download/DTM Scans")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val u = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+            if (u != null) {
+                contentResolver.openOutputStream(u)?.use { Scan.pdf(bmp, it) }
+                contentResolver.update(u, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            }
+        } catch (e: Exception) { main.post { toast("PDF-Fehler: ${e.message}") } }
+        thumbFrom(bmp)
+        main.post { toast(if (found) "Scan gespeichert: PDF in Download/DTM Scans + JPG" else "Kein Blattrand gefunden – ganzes Bild aufgehellt gespeichert (PDF + JPG)") }
+    }
+
+    private fun lapseDir() = java.io.File(cacheDir, "lapse").also { it.mkdirs() }
+
+    private fun saveLapseFrame(bytes: ByteArray, idx: Int) {
+        try {
+            val b = Processing.decodeRotated(bytes, exifRotation(bytes), 2_100_000) ?: return
+            val s = Processing.stylize(applyFx(b), currentLook(), vignetteOn, grainOn, cropAspectFor())
+            java.io.FileOutputStream(java.io.File(lapseDir(), "f%04d.jpg".format(idx))).use { s.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (idx == 1) thumbFrom(s)
+            s.recycle()
+        } catch (e: Exception) { }
+    }
+
+    private fun finishLapse() {
+        val files = lapseDir().listFiles()?.filter { it.name.endsWith(".jpg") }?.sortedBy { it.name } ?: emptyList()
+        if (files.size < 2) { main.post { toast("Zu wenig Bilder für ein Video") }; return }
+        val v = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "${stamp(System.currentTimeMillis())}_Zeitraffer.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/DTM Sternenkamera")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return
+        val pfd = contentResolver.openFileDescriptor(uri, "w") ?: return
+        val ok = VideoTools.encodeLapse(files, pfd.fileDescriptor, lapseFps)
+        try { pfd.close() } catch (e: Exception) { }
+        if (ok) {
+            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            lastUri = uri; lastMime = "video/*"
+            try { val t = contentResolver.loadThumbnail(uri, Size(240, 240), null); main.post { thumb.setImageBitmap(t) } } catch (e: Exception) { }
+            main.post { toast("Zeitraffer gespeichert (${files.size} Bilder, ${files.size / max(1, lapseFps)} s)") }
+        } else {
+            try { contentResolver.delete(uri, null, null) } catch (e: Exception) { }
+            main.post { toast("Zeitraffer konnte nicht erstellt werden") }
+        }
+        files.forEach { it.delete() }
+    }
+
+    /** Zeitlupe: aufgenommene Datei mit gedehnten Zeitstempeln neu verpacken */
+    private fun makeSlow(src: Uri) {
+        val v = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "${stamp(System.currentTimeMillis())}_Zeitlupe.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/DTM Sternenkamera")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val dst = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: return
+        var ok = false
+        try {
+            contentResolver.openFileDescriptor(src, "r")?.use { i ->
+                contentResolver.openFileDescriptor(dst, "rw")?.use { o ->
+                    ok = VideoTools.slowRemux(i.fileDescriptor, o.fileDescriptor, slowFactor, sensorOrientation)
+                }
+            }
+        } catch (e: Exception) { ok = false }
+        if (ok) {
+            contentResolver.update(dst, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            try { contentResolver.delete(src, null, null) } catch (e: Exception) { }
+            lastUri = dst; lastMime = "video/*"
+            try { val t = contentResolver.loadThumbnail(dst, Size(240, 240), null); main.post { thumb.setImageBitmap(t) } } catch (e: Exception) { }
+            main.post { toast("Zeitlupe ×$slowFactor gespeichert") }
+        } else {
+            try { contentResolver.delete(dst, null, null) } catch (e: Exception) { }
+            main.post { toast("Zeitlupe nicht möglich – Original bleibt erhalten") }
+        }
+    }
+
     private val progressTick = object : Runnable {
         override fun run() {
             val j = job ?: return
@@ -1207,11 +1434,12 @@ class MainActivity : Activity(), SensorEventListener {
                 val left = ((j.expStartMs + e / 1_000_000L - SystemClock.uptimeMillis()) / 1000.0).coerceAtLeast(0.0)
                 if (sb.isNotEmpty()) sb.append("\n")
                 sb.append("Belichtung … noch %.0f s".format(ceil(left)))
-            } else if (j.m == Mode.INTERVAL && j.taken == j.received && j.taken < j.total) {
+            } else if ((j.m == Mode.INTERVAL || j.m == Mode.TIMELAPSE) && j.taken == j.received && j.taken < j.total) {
                 val due = j.startMs + j.taken.toLong() * intervalS * 1000L
                 val left = ((due - SystemClock.uptimeMillis()) / 1000.0).coerceAtLeast(0.0)
                 sb.append("\nnächstes in %.0f s".format(ceil(left)))
             }
+            if (j.gapMs > 0 && j.taken == j.received && j.taken < j.total) sb.append("\nnächste Pose …")
             if (!j.cancelled) setBig(sb.toString())
             main.postDelayed(this, 250)
         }
@@ -1235,10 +1463,10 @@ class MainActivity : Activity(), SensorEventListener {
             px >= 1920L * 1080 -> 18_000_000
             else -> 10_000_000
         }
-        var br = if (fps >= 50) base * 3 / 2 else base
+        var br = if (vfps() >= 50) base * 3 / 2 else base
         if (hevc) br = br * 6 / 10
         r.setVideoEncodingBitRate(br)
-        r.setVideoFrameRate(fps)
+        r.setVideoFrameRate(vfps())
         r.setVideoSize(size.width, size.height)
         r.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
         if (audio) {
@@ -1264,7 +1492,7 @@ class MainActivity : Activity(), SensorEventListener {
             }
             val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: throw Exception("kein Speicherplatz")
             val pfd = contentResolver.openFileDescriptor(uri, "w") ?: throw Exception("Datei")
-            val r = buildRecorder(vsurf, pfd.fileDescriptor, null, audioAllowed())
+            val r = buildRecorder(vsurf, pfd.fileDescriptor, null, audioAllowed() && mode != Mode.SLOWMO)
             r.prepare()
             recorder = r; recPfd = pfd; recUri = uri
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
@@ -1311,6 +1539,7 @@ class MainActivity : Activity(), SensorEventListener {
             val v = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
             contentResolver.update(uri, v, null, null)
             lastUri = uri; lastMime = "video/*"
+            if (mode == Mode.SLOWMO) { main.post { setBig("Zeitlupe wird erstellt …") }; procHandler?.post { makeSlow(uri); setBig("") }; return }
             procHandler?.post {
                 try {
                     val t = contentResolver.loadThumbnail(uri, Size(240, 240), null)
@@ -1326,7 +1555,7 @@ class MainActivity : Activity(), SensorEventListener {
         override fun run() {
             if (!recording) return
             val sec = (SystemClock.uptimeMillis() - recStartMs) / 1000
-            infoText.text = "● REC  %02d:%02d".format(sec / 60, sec % 60) + "\n" + videoLabel() + " · ${fps} fps"
+            infoText.text = "● REC  %02d:%02d".format(sec / 60, sec % 60) + "\n" + videoLabel() + " · ${vfps()} fps"
             main.postDelayed(this, 500)
         }
     }
@@ -1349,18 +1578,21 @@ class MainActivity : Activity(), SensorEventListener {
     private fun startPano() {
         if (session == null) return
         if (lastYaw.isNaN()) { toast("Kein Lagesensor – Panorama nicht möglich"); return }
-        val fov = hfovDeg()
+        val vert = panDir >= 2
+        val fovShort = hfovDeg()
+        val ratio = jpegReader?.let { max(it.width, it.height).toDouble() / min(it.width, it.height) } ?: 1.333
+        val fov = if (vert) Math.toDegrees(2 * atan(ratio * tan(Math.toRadians(fovShort) / 2))) else fovShort
         val step = fov * 0.55
         val targets = ArrayList<Double>()
-        if (pano360) {
+        if (pano360 && !vert) {
             val n = ceil(360.0 / step).toInt().coerceAtLeast(3)
             for (k in 0 until n) targets.add(k * 360.0 / n)
         } else {
-            val span = max(0.0, 180.0 - fov)
+            val span = max(0.0, (if (vert) 130.0 else 180.0) - fov)
             val n = (ceil(span / step).toInt() + 1).coerceAtLeast(2)
             for (k in 0 until n) targets.add(k * span / (n - 1))
         }
-        val p = Pano(targets, pano360)
+        val p = Pano(targets, pano360 && !vert, panDir)
         p.yaw0 = yawUnwrapped; p.pitch0 = pitchDeg
         p.exp = liveExp; p.isoV = liveIso; p.focus = liveFocus
         zoom = 1f
@@ -1370,20 +1602,30 @@ class MainActivity : Activity(), SensorEventListener {
         updatePanoUi()
     }
 
+    private fun scanRel(p: Pano): Double = when (p.dir) {
+        0 -> yawUnwrapped - p.yaw0
+        1 -> -(yawUnwrapped - p.yaw0)
+        2 -> pitchDeg - p.pitch0
+        else -> -(pitchDeg - p.pitch0)
+    }
+    private fun perpDrift(p: Pano): Double = if (p.dir >= 2) (yawUnwrapped - p.yaw0) else (pitchDeg - p.pitch0)
+
     private fun checkPanoCapture() {
         val p = pano ?: return
         if (p.finished || p.pending) return
         if (p.next >= p.targets.size) { finishPano(); return }
-        val rel = yawUnwrapped - p.yaw0
+        val rel = scanRel(p)
         val diff = p.targets[p.next] - rel
-        val pd = pitchDeg - p.pitch0
-        if (abs(diff) < 2.0 && abs(pd) < 4.0 && abs(yawRate) < 20.0) capturePano(p, rel, pitchDeg)
+        val pd = perpDrift(p)
+        val rate = if (p.dir >= 2) pitchRate else yawRate
+        if (abs(diff) < 2.0 && abs(pd) < 4.0 && abs(rate) < 20.0) capturePano(p, rel, pitchDeg)
     }
 
     private fun capturePano(p: Pano, relDeg: Double, pitch: Double) {
         val s = session ?: return; val d = device ?: return
         p.pending = true
-        val yawR = Math.toRadians(relDeg); val pitchR = Math.toRadians(pitch - p.pitch0)
+        val yawR = if (p.dir >= 2) Math.toRadians(pitchDeg - p.pitch0) else Math.toRadians(yawUnwrapped - p.yaw0)
+        val pitchR = if (p.dir >= 2) 0.0 else Math.toRadians(pitch - p.pitch0)
         camHandler?.post {
             try {
                 val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
@@ -1419,14 +1661,14 @@ class MainActivity : Activity(), SensorEventListener {
     private fun updatePanoUi() {
         val p = pano
         if (p == null) { assist.pano = null; assist.invalidate(); return }
-        val rel = (yawUnwrapped - p.yaw0).toFloat()
+        val rel = scanRel(p).toFloat()
         val next = if (p.next < p.targets.size) p.targets[p.next].toFloat() else rel
-        val pd = (pitchDeg - p.pitch0).toFloat()
+        val pd = perpDrift(p).toFloat()
         val msg = when {
             p.pending -> "Aufnahme …"
-            rel < next - 25 -> "langsam nach rechts drehen"
+            rel < next - 25 -> "langsam nach " + arrayOf("rechts", "links", "oben", "unten")[p.dir] + " bewegen"
             rel > next + 3 -> "zu weit – etwas zurück"
-            abs(pd) > 4 -> if (pd > 0) "etwas tiefer halten" else "etwas höher halten"
+            abs(pd) > 4 -> if (p.dir >= 2) "seitlich nicht abdriften" else if (pd > 0) "etwas tiefer halten" else "etwas höher halten"
             else -> "ruhig halten"
         }
         assist.pano = AssistOverlay.PanoUi(rel, next, p.frames.size, p.targets.size, -pd, msg)
@@ -1447,8 +1689,8 @@ class MainActivity : Activity(), SensorEventListener {
         val full = p.full && p.next >= p.targets.size
         procHandler?.post {
             try {
-                val bmp = Processing.panorama(fr, sensorOrientation, fxActive, activeShort, focalMm, physShortMm, full)
-                if (bmp != null) saveBitmap(bmp, "${stamp(System.currentTimeMillis())}_Panorama${if (full) "360" else ""}", false)
+                val bmp = Processing.panorama(fr, if (p.dir >= 2) (sensorOrientation + 90) % 360 else sensorOrientation, fxActive, activeShort, focalMm, physShortMm, full)
+                if (bmp != null) saveBitmap(if (p.dir >= 2) Processing.rotate(bmp, 270) else bmp, "${stamp(System.currentTimeMillis())}_Panorama${if (full) "360" else if (p.dir >= 2) "_vertikal" else ""}", false, false)
                 else main.post { toast("Panorama nicht möglich") }
             } catch (e: OutOfMemoryError) {
                 main.post { toast("Zu wenig Speicher für das Panorama") }
@@ -1474,7 +1716,11 @@ class MainActivity : Activity(), SensorEventListener {
             yawRate = yawRate * 0.7 + (d / dt * 1000.0) * 0.3
         }
         lastYaw = yaw; yawDeg = yaw; lastSensorMs = now
-        pitchDeg = Math.toDegrees(asin(fz.toDouble().coerceIn(-1.0, 1.0)))
+        val np = Math.toDegrees(asin(fz.toDouble().coerceIn(-1.0, 1.0)))
+        val dtp = (now - lastPitchMs).coerceAtLeast(1)
+        if (lastPitchMs > 0) pitchRate = pitchRate * 0.7 + ((np - pitchDeg) / dtp * 1000.0) * 0.3
+        lastPitchMs = now
+        pitchDeg = np
         // "oben" im Gerätesystem für die Wasserwaage
         assist.upX = rotM[6]; assist.upY = rotM[7]
         if (pano != null) { checkPanoCapture(); updatePanoUi() }
@@ -1510,6 +1756,60 @@ class MainActivity : Activity(), SensorEventListener {
                 } catch (e: Exception) { }
                 bmp.recycle()
                 anaBusy = false
+            }
+        }
+    }
+
+    // ================================================================== Effekt- und Scanner-Vorschau
+    private fun applyFxLook() {
+        if (!::fxView.isInitialized) return
+        val look = currentLook()
+        fxView.colorFilter = if (look != null) ColorMatrixColorFilter(look) else null
+    }
+
+    private val fxTick = object : Runnable {
+        override fun run() {
+            main.postDelayed(this, 170)
+            val want = fxIdx > 0 && !isVid() && pano == null && job == null && !recording && texture.isAvailable && mode != Mode.SCAN
+            if (!want) { if (fxView.visibility != View.GONE) fxView.visibility = View.GONE; return }
+            if (fxBusy) return
+            val h = anaHandler ?: return
+            val tw = texture.width; val th = texture.height
+            if (tw <= 0 || th <= 0) return
+            val aw = if (FaceFx.let { Fx.needsFace(fxIdx) }) 300 else 260
+            val ah = (aw.toLong() * th / tw).toInt().coerceAtLeast(1)
+            val bmp = try { texture.getBitmap(aw, ah) } catch (e: Exception) { null } ?: return
+            fxBusy = true
+            val id = fxIdx
+            h.post {
+                try {
+                    val r = Fx.apply(bmp, id)
+                    main.post { fxView.setImageBitmap(r); applyFxLook(); fxView.visibility = View.VISIBLE }
+                } catch (e: Throwable) { } finally { fxBusy = false }
+            }
+        }
+    }
+
+    private val scanTick = object : Runnable {
+        override fun run() {
+            main.postDelayed(this, 350)
+            if (mode != Mode.SCAN || job != null || !texture.isAvailable) {
+                if (quadView.quad != null) { quadView.quad = null; quadView.invalidate() }
+                return
+            }
+            if (scanBusy) return
+            val h = anaHandler ?: return
+            val tw = texture.width; val th = texture.height
+            if (tw <= 0 || th <= 0) return
+            val ah = (160L * th / tw).toInt().coerceAtLeast(1)
+            val bmp = try { texture.getBitmap(160, ah) } catch (e: Exception) { null } ?: return
+            scanBusy = true
+            h.post {
+                try {
+                    val q = Scan.detectQuad(bmp)
+                    scanQuad = q
+                    main.post { quadView.quad = q; quadView.invalidate() }
+                } catch (e: Throwable) { } finally { bmp.recycle(); scanBusy = false }
             }
         }
     }
@@ -1561,9 +1861,9 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     // ================================================================== Speichern
-    private fun saveBitmap(src: Bitmap, baseName: String, allowCrop: Boolean = true) {
+    private fun saveBitmap(src: Bitmap, baseName: String, allowCrop: Boolean = true, useFx: Boolean = true) {
         val bmp = try {
-            Processing.stylize(src, currentLook(), vignetteOn, grainOn, if (allowCrop) cropAspectFor() else 0f)
+            Processing.stylize(if (useFx) applyFx(src) else src, currentLook(), vignetteOn, grainOn, if (allowCrop) cropAspectFor() else 0f)
         } catch (e: OutOfMemoryError) { src }
         val uri = insertMedia("$baseName.jpg", "image/jpeg")
         if (uri != null) {
@@ -1615,7 +1915,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun click() { if (shutterSound) sound?.play(MediaActionSound.SHUTTER_CLICK) }
 
-    private fun currentLook() = if (mode == Mode.VIDEO) null else Processing.lookMatrix(filterIdx, contrastK, satK, brightK, warmK)
+    private fun currentLook() = if (isVid()) null else Processing.lookMatrix(filterIdx, contrastK, satK, brightK, warmK)
     private fun cropAspectFor(): Float = when (formatIdx) { 2 -> 9f / 20f; 3 -> 1f; else -> 0f }
     private fun maxPostPixels(): Int = (Runtime.getRuntime().maxMemory() * 0.45 / 12).toLong().coerceIn(8_000_000L, 52_000_000L).toInt()
 
@@ -1670,16 +1970,16 @@ class MainActivity : Activity(), SensorEventListener {
     private fun saveJpeg(bytes: ByteArray, baseName: String) {
         val look = currentLook()
         val crop = cropAspectFor()
-        if (look != null || vignetteOn || grainOn || crop > 0f) {
+        if (look != null || vignetteOn || grainOn || crop > 0f || fxIdx > 0) {
             try {
-                val styled = Processing.decodeRotated(bytes, exifRotation(bytes), maxPostPixels())
+                val styled = Processing.decodeRotated(bytes, exifRotation(bytes), if (fxIdx > 0) min(maxPostPixels(), 12_000_000) else maxPostPixels())
                 if (styled != null) {
-                    if (keepOriginal && (look != null || vignetteOn || grainOn)) {
+                    if (keepOriginal && (look != null || vignetteOn || grainOn || fxIdx > 0)) {
                         insertMedia("${baseName}_Original.jpg", "image/jpeg")?.let { u ->
                             contentResolver.openOutputStream(u)?.use { it.write(bytes) }; publish(u)
                         }
                     }
-                    val out = Processing.stylize(styled, look, vignetteOn, grainOn, crop)
+                    val out = Processing.stylize(applyFx(styled), look, vignetteOn, grainOn, crop)
                     val uri = insertMedia("$baseName.jpg", "image/jpeg")
                     if (uri != null) {
                         contentResolver.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, jpegQuality, it) }
@@ -1798,7 +2098,7 @@ class MainActivity : Activity(), SensorEventListener {
             toast("Diese Kamera erlaubt keine manuelle Belichtung – andere Kamera in ⚙ wählen")
             return
         }
-        var sessionChange = (m == Mode.VIDEO) != (mode == Mode.VIDEO)
+        var sessionChange = isVid(m) != isVid() || m == Mode.SLOWMO || mode == Mode.SLOWMO
         val old = mode
         tapRegion = null
         // Makro: Kamera mit kürzester Naheinstellung wählen, beim Verlassen zurück
@@ -1849,6 +2149,17 @@ class MainActivity : Activity(), SensorEventListener {
             Mode.LANDSCAPE -> { afAuto = true; zoom = 1f }
             Mode.MACRO -> { afAuto = true; zoom = 1f }
             Mode.PANORAMA -> { afAuto = true; zoom = 1f; timerS = 0 }
+            Mode.FUN -> { afAuto = true; if (fxIdx == 0) fxIdx = 8 }
+            Mode.NIGHT, Mode.ULTRA -> { afAuto = true; zoom = 1f }
+            Mode.SCAN -> { afAuto = true; zoom = 1f; timerS = 0 }
+            Mode.BOOTH -> { afAuto = true; zoom = 1f; if (timerS == 0) timerS = 3 }
+            Mode.MULTI -> { afAuto = true; if (frames < 2 || frames > 5) frames = 2 }
+            Mode.SPORT -> { afAuto = true; if (burst < 3) burst = 5 }
+            Mode.TIMELAPSE -> { afAuto = true; if (frames < 10) frames = 60; if (intervalS < 2) intervalS = 5; if (timerS == 0) timerS = 2 }
+            Mode.SLOWMO -> {
+                val i = videoSizes.indexOfFirst { it.height <= 1080 }
+                if (i >= 0) videoResIndex = i
+            }
             Mode.AUTO -> afAuto = true
             else -> {}
         }
@@ -1860,7 +2171,12 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun paramsFor(m: Mode): List<Param> {
         val l = ArrayList<Param>()
-        if (m == Mode.VIDEO) {
+        if (m == Mode.SLOWMO) {
+            l.add(Param.SLOWF); l.add(Param.EV); l.add(Param.WB); l.add(Param.TIMER)
+            if (zoomMax - zoomMin > 0.01f) l.add(Param.ZOOM)
+            return l
+        }
+        if (isVid(m)) {
             if (manualOk) l.add(Param.VEXP)
             if (isManual(m)) { l.add(Param.ISO); l.add(Param.TIME) } else l.add(Param.EV)
             if (minFocus > 0f) l.add(Param.FOCUS)
@@ -1871,16 +2187,21 @@ class MainActivity : Activity(), SensorEventListener {
             if (zoomMax - zoomMin > 0.01f) l.add(Param.ZOOM)
             return l
         }
-        if (m == Mode.PANORAMA) { l.add(Param.PANO); l.add(Param.EV); l.add(Param.WB); l.add(Param.FILTER); return l }
+        if (m == Mode.PANORAMA) { l.add(Param.PANDIR); if (panDir < 2) l.add(Param.PANO); l.add(Param.EV); l.add(Param.WB); l.add(Param.FILTER); return l }
+        if (m == Mode.SCAN) { l.add(Param.SCANM); l.add(Param.EV); l.add(Param.WB); l.add(Param.TIMER); return l }
         if (isManual(m)) { l.add(Param.ISO); l.add(Param.TIME) } else l.add(Param.EV)
-        l.add(Param.FILTER)
-        if (m == Mode.AUTO || m == Mode.MANUAL || m == Mode.MACRO) l.add(Param.BURST)
+        l.add(Param.FILTER); l.add(Param.FX)
+        if (m == Mode.BOOTH) l.add(Param.BOOTHL)
+        if (m == Mode.SPORT) l.add(Param.FREEZE)
+        if (m == Mode.AUTO) l.add(Param.CLEAR)
+        if (m == Mode.AUTO || m == Mode.MANUAL || m == Mode.MACRO || m == Mode.SPORT) l.add(Param.BURST)
         if (m == Mode.PORTRAIT) l.add(Param.BLUR)
         if ((m == Mode.LANDSCAPE || m == Mode.AUTO) && manualOk) l.add(Param.HDR)
         if (minFocus > 0f) l.add(Param.FOCUS)
         l.add(Param.WB)
-        if (m == Mode.STARS || m == Mode.TRAILS || m == Mode.LONG || m == Mode.INTERVAL) l.add(Param.FRAMES)
-        if (m == Mode.INTERVAL) l.add(Param.INTERVAL)
+        if (m == Mode.STARS || m == Mode.TRAILS || m == Mode.LONG || m == Mode.INTERVAL || m == Mode.TIMELAPSE || m == Mode.MULTI) l.add(Param.FRAMES)
+        if (m == Mode.INTERVAL || m == Mode.TIMELAPSE) l.add(Param.INTERVAL)
+        if (m == Mode.TIMELAPSE) l.add(Param.LAPSE)
         l.add(Param.TIMER)
         if (zoomMax - zoomMin > 0.01f) l.add(Param.ZOOM)
         return l
@@ -1904,6 +2225,14 @@ class MainActivity : Activity(), SensorEventListener {
         Param.PANO -> if (pano360) "360°" else "180°"
         Param.FILTER -> Processing.filterNames[filterIdx]
         Param.BURST -> if (burst <= 1) "aus" else "$burst×"
+        Param.FX -> Fx.names[fxIdx]
+        Param.PANDIR -> arrayOf("→ rechts", "← links", "↑ oben", "↓ unten")[panDir]
+        Param.SLOWF -> "×$slowFactor"
+        Param.LAPSE -> "$lapseFps fps"
+        Param.SCANM -> Scan.modeNames[scanMode]
+        Param.BOOTHL -> arrayOf("2×2", "Streifen", "randlos")[boothLayout]
+        Param.CLEAR -> if (clearZoom) "AN" else "AUS"
+        Param.FREEZE -> "1/${freezeSteps[freezeIdx]}"
     }
 
     // Slider: Anzahl Schritte, aktueller Index, Setzen
@@ -1925,6 +2254,14 @@ class MainActivity : Activity(), SensorEventListener {
         Param.PANO -> 2
         Param.FILTER -> Processing.filterNames.size
         Param.BURST -> burstSteps.size
+        Param.FX -> Fx.names.size
+        Param.PANDIR -> 4
+        Param.SLOWF -> 3
+        Param.LAPSE -> 3
+        Param.SCANM -> Scan.modeNames.size
+        Param.BOOTHL -> 3
+        Param.CLEAR -> 2
+        Param.FREEZE -> freezeSteps.size
     }
 
     private fun paramIndex(p: Param) = when (p) {
@@ -1945,6 +2282,14 @@ class MainActivity : Activity(), SensorEventListener {
         Param.PANO -> if (pano360) 1 else 0
         Param.FILTER -> filterIdx
         Param.BURST -> nearestIdxI(burstSteps, burst)
+        Param.FX -> fxIdx
+        Param.PANDIR -> panDir
+        Param.SLOWF -> nearestIdxI(listOf(2, 4, 8), slowFactor)
+        Param.LAPSE -> nearestIdxI(listOf(12, 24, 30), lapseFps)
+        Param.SCANM -> scanMode
+        Param.BOOTHL -> boothLayout
+        Param.CLEAR -> if (clearZoom) 1 else 0
+        Param.FREEZE -> freezeIdx
     }
 
     private fun setParamIndex(p: Param, i: Int) {
@@ -1969,13 +2314,22 @@ class MainActivity : Activity(), SensorEventListener {
             Param.PANO -> pano360 = i == 1
             Param.FILTER -> { filterIdx = i; applyLook() }
             Param.BURST -> burst = burstSteps[i]
+            Param.FX -> fxIdx = i
+            Param.PANDIR -> panDir = i
+            Param.SLOWF -> slowFactor = listOf(2, 4, 8)[i]
+            Param.LAPSE -> lapseFps = listOf(12, 24, 30)[i]
+            Param.SCANM -> scanMode = i
+            Param.BOOTHL -> boothLayout = i
+            Param.CLEAR -> clearZoom = i == 1
+            Param.FREEZE -> freezeIdx = i
         }
         updatePanelValue()
         refreshParamRow()
         updateInfo()
         if (p == Param.FOCUS) tapRegion = null
         if (p != Param.FRAMES && p != Param.INTERVAL && p != Param.TIMER && p != Param.RES &&
-            p != Param.HDR && p != Param.BLUR && p != Param.PANO && p != Param.FILTER && p != Param.BURST) startPreview()
+            p != Param.HDR && p != Param.BLUR && p != Param.PANO && p != Param.FILTER && p != Param.BURST && p != Param.FX && p != Param.PANDIR &&
+            p != Param.SLOWF && p != Param.LAPSE && p != Param.SCANM && p != Param.BOOTHL && p != Param.CLEAR && p != Param.FREEZE) startPreview()
     }
 
     // ================================================================== UI bauen
@@ -2014,6 +2368,10 @@ class MainActivity : Activity(), SensorEventListener {
 
         grid = StarGrid(this)
         root.addView(grid, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+        fxView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_XY; visibility = View.GONE }
+        root.addView(fxView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+        quadView = QuadView(this)
+        root.addView(quadView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
 
         // ---- oben: Modi + Info
         val top = LinearLayout(this).apply {
@@ -2113,7 +2471,7 @@ class MainActivity : Activity(), SensorEventListener {
         root.addView(bottom, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         bottomBar = bottom
         assist = AssistOverlay(this, texture, top, bottom)
-        root.addView(assist, 2, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(assist, 4, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
 
         // Doppeltipp auf Vorschau = Fokus ∞ (schnell für Sterne)
@@ -2139,7 +2497,13 @@ class MainActivity : Activity(), SensorEventListener {
         val sgd = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 if (zoomMax - zoomMin <= 0.01f) return true
-                zoom = (zoom * d.scaleFactor).coerceIn(zoomMin, zoomMax)
+                val nz = zoom * d.scaleFactor
+                val nowMs = SystemClock.uptimeMillis()
+                if (mode != Mode.MACRO && !recording && job == null && pano == null && nowMs - lastLensSwitch > 1500 && !onMacro()) {
+                    if (!onUw() && uwCam >= 0 && zoomMin >= 0.99f && nz < 0.99f) { lastLensSwitch = nowMs; zoom = 1f; switchCam(uwCam); return true }
+                    if (onUw() && mainCam >= 0 && nz > 1.9f) { lastLensSwitch = nowMs; zoom = 1f; switchCam(mainCam); return true }
+                }
+                zoom = nz.coerceIn(zoomMin, zoomMax)
                 startPreview(); refreshParamRow(); refreshLensRow(); updateInfo()
                 return true
             }
@@ -2166,6 +2530,10 @@ class MainActivity : Activity(), SensorEventListener {
         }
         texture.layoutParams = FrameLayout.LayoutParams(vw, h, Gravity.CENTER)
         grid.layoutParams = FrameLayout.LayoutParams(vw, h, Gravity.CENTER)
+        if (::fxView.isInitialized) {
+            fxView.layoutParams = FrameLayout.LayoutParams(vw, h, Gravity.CENTER)
+            quadView.layoutParams = FrameLayout.LayoutParams(vw, h, Gravity.CENTER)
+        }
     }
 
     private fun refreshAllUi() {
@@ -2189,8 +2557,9 @@ class MainActivity : Activity(), SensorEventListener {
         if (!::assist.isInitialized) return
         val look = currentLook()
         texture.setLayerPaint(if (look != null) Paint().apply { colorFilter = ColorMatrixColorFilter(look) } else null)
-        assist.vignette = vignetteOn && mode != Mode.VIDEO
-        assist.cropAspect = if (mode == Mode.VIDEO || mode == Mode.PANORAMA) 0f else cropAspectFor()
+        applyFxLook()
+        assist.vignette = vignetteOn && !isVid()
+        assist.cropAspect = if (isVid() || mode == Mode.PANORAMA) 0f else cropAspectFor()
         assist.invalidate()
     }
 
@@ -2316,8 +2685,8 @@ class MainActivity : Activity(), SensorEventListener {
         if (!::infoText.isInitialized) return
         if (recording) return
         val sb = StringBuilder()
-        if (mode == Mode.VIDEO) sb.append("Video ${videoLabel()} · $fps fps${if (hevc) " · HEVC" else ""}${if (audioAllowed()) " · Ton" else " · ohne Ton"}\n")
-        if (isManual() && mode == Mode.VIDEO) {
+        if (isVid()) sb.append("Video ${videoLabel()} · ${vfps()} fps${if (hevc) " · HEVC" else ""}${if (audioAllowed()) " · Ton" else " · ohne Ton"}\n")
+        if (isManual() && isVid()) {
             sb.append("ISO $iso · ${fmtTime(min(expNs, frameNs()))}")
         } else if (isManual()) {
             sb.append("ISO $iso · ${fmtTime(expNs)}")
@@ -2328,13 +2697,14 @@ class MainActivity : Activity(), SensorEventListener {
         }
         sb.append("\nFokus ${if (afAuto) "AF " + fmtFocus(liveFocus) else fmtFocus(focusD)} · WB ${wbLabel(wbIndex)}")
         if (abs(zoom - 1f) > 0.01f) sb.append(" · %.1f×".format(zoom))
-        if (filterIdx != 0 && mode != Mode.VIDEO) sb.append(" · ${Processing.filterNames[filterIdx]}")
+        if (filterIdx != 0 && !isVid()) sb.append(" · ${Processing.filterNames[filterIdx]}")
+        if (fxIdx != 0 && !isVid()) sb.append(" · ${Fx.names[fxIdx]}")
         if (maxResMode) sb.append(" · 50 MP")
         if (gpsOn && lastLocation != null) sb.append(" · GPS")
         if ((mode == Mode.LANDSCAPE || mode == Mode.AUTO) && hdrOn && manualOk) sb.append(" · HDR")
         if (aeLock) sb.append(" · AE-L")
         if (saveRaw && rawReader != null) sb.append(" · RAW")
-        if (mode != Mode.VIDEO) sb.append("\nmax. Belichtung: ${fmtTime(expRange.upper)} · ISO ${isoRange.lower}–${isoRange.upper}")
+        if (!isVid()) sb.append("\nmax. Belichtung: ${fmtTime(expRange.upper)} · ISO ${isoRange.lower}–${isoRange.upper}")
         infoText.text = sb.toString()
     }
 
@@ -2378,6 +2748,7 @@ class MainActivity : Activity(), SensorEventListener {
         sw("RAW (DNG) zusätzlich speichern" + if (!rawOk) " – nicht unterstützt" else "", saveRaw, rawOk) { saveRaw = it }
         sw("50 MP volle Auflösung (sonst 12,5 MP – heller & rauschärmer bei Nacht)", fullRes) { fullRes = it; maxResFailed = false; needReopen = true }
         sw("Vollbild-Vorschau (ganzer Bildschirm)", fullscreen) { fullscreen = it; needReopen = true }
+        sw("Klar-Zoom: ab 2× werden 5 Bilder verrechnet (schärfer)", clearZoom) { clearZoom = it }
 
         fun radios(title: String, names: Array<String>, sel: Int, base: Int, onSel: (Int) -> Unit) {
             label(title)
@@ -2503,6 +2874,10 @@ class MainActivity : Activity(), SensorEventListener {
                    "• Tippen = Fokus + Belichtung auf die Stelle, lange drücken = Belichtung sperren, 2 Finger = Zoom\n" +
                    "• 360°: auslösen, langsam nach rechts drehen, den gelben Punkt in den Kreis bringen – Auslöser beendet früher\n" +
                    "• Porträt erkennt Personen; HDR braucht ruhige Hand oder Stativ\n" +
+                   "• SPASS/EFFEKT: Tier- und Alien-Masken brauchen ein Gesicht von vorn; Spiegel, Kaleidoskop, Tunnel, Cartoon, Gemälde gehen immer\n" +
+                   "• ZEITLUPE: nur so flüssig wie die Bildrate der Kamera (60/120 fps); FAKTOR größer = langsamer, aber ruckeliger\n" +
+                   "• SCANNER: dunkler Untergrund, gutes Licht – das Blatt wird entzerrt und als PDF gespeichert\n" +
+                   "• Pinch-Zoom wechselt automatisch zwischen Ultraweitwinkel und Hauptkamera\n" +
                    "• Video: BELICHT. auf MANUELL = feste ISO/Zeit (Zeit max. 1/Bildrate); für flüssige Bewegung ca. 1/(2×fps)\n" +
                    "• Bilder: Pictures/DTM Sternenkamera · Videos: Movies/DTM Sternenkamera"
         })
@@ -2522,6 +2897,22 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     // ================================================================== eigene Views
+    inner class QuadView(c: Context) : View(c) {
+        var quad: FloatArray? = null
+        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(80, 230, 120); style = Paint.Style.STROKE; strokeWidth = dp(3f) }
+        private val fill = Paint().apply { color = Color.argb(50, 80, 230, 120) }
+        override fun onDraw(cv: Canvas) {
+            val q = quad ?: return
+            val path = Path()
+            for (k in 0 until 4) {
+                val x = q[2 * k] * width; val y = q[2 * k + 1] * height
+                if (k == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            path.close()
+            cv.drawPath(path, fill); cv.drawPath(path, line)
+        }
+    }
+
     inner class StarGrid(c: Context) : View(c) {
         private val p = Paint().apply { color = Color.argb(90, 255, 255, 255); strokeWidth = 2f }
         override fun onDraw(cv: Canvas) {
@@ -2560,8 +2951,8 @@ class MainActivity : Activity(), SensorEventListener {
             cv.drawCircle(cx, cy, r, ring)
             when (state) {
                 0 -> {
-                    fill.color = if (mode == Mode.VIDEO) Color.rgb(230, 40, 40) else if (isManual()) accent else Color.WHITE
-                    cv.drawCircle(cx, cy, r - dp(if (mode == Mode.VIDEO) 14f else 8f), fill)
+                    fill.color = if (isVid()) Color.rgb(230, 40, 40) else if (isManual()) accent else Color.WHITE
+                    cv.drawCircle(cx, cy, r - dp(if (isVid()) 14f else 8f), fill)
                 }
                 1 -> { fill.color = Color.rgb(230, 50, 50); val s = r * 0.45f; cv.drawRoundRect(cx - s, cy - s, cx + s, cy + s, dp(6f), dp(6f), fill) }
                 else -> { fill.color = Color.rgb(230, 120, 50); cv.drawCircle(cx, cy, r - dp(8f), fill) }
