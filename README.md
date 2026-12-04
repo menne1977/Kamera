@@ -9,6 +9,7 @@ Android-Kamera-App mit voller manueller Steuerung (Camera2) für Sterne, Langzei
 - **STERNSPUREN** – viele Bilder werden aufgehellt übereinandergelegt (Sternspuren, Lichtspuren)
 - **LANGZEIT** – tagsüber wie ein ND-Filter: viele Bilder gemittelt (Wasser weich, Leute verschwinden)
 - **INTERVALL** – Zeitraffer-Einzelbilder in festem Abstand
+- **VIDEO** – bis 4K, 24/25/30/60 fps, Belichtung Auto oder Manuell (ISO/Zeit), Fokus, Weißabgleich, Zoom, Ton, Stabilisierung, H.264 oder HEVC
 
 ## Einstellungen
 ISO · Verschlusszeit (bis zum Maximum der Kamera) · Fokus manuell/∞/AF · Weißabgleich (Presets + 2000–10000 K) ·

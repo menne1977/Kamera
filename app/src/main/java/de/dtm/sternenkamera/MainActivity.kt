@@ -17,6 +17,9 @@ import android.hardware.camera2.params.RggbChannelVector
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaRecorder
+import android.os.ParcelFileDescriptor
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
@@ -39,12 +42,14 @@ class MainActivity : Activity() {
         STARS("STERNE", "Stativ! Fokus ∞, hohe ISO, lange Belichtung. Mehrere Bilder = weniger Rauschen"),
         TRAILS("STERNSPUREN", "Viele Bilder werden aufgehellt übereinandergelegt → Sternspuren / Lichtspuren"),
         LONG("LANGZEIT", "Tagsüber: viele Bilder gemittelt = wie ND-Filter (Wasser weich, Leute verschwinden)"),
-        INTERVAL("INTERVALL", "Zeitraffer: Bilder in festem Abstand einzeln speichern")
+        INTERVAL("INTERVALL", "Zeitraffer: Bilder in festem Abstand einzeln speichern"),
+        VIDEO("VIDEO", "Video: Auflösung, Bildrate, Belichtung Auto oder Manuell, Ton, Stabilisierung")
     }
 
     private enum class Param(val title: String) {
         ISO("ISO"), TIME("ZEIT"), FOCUS("FOKUS"), WB("WB"), EV("EV"),
-        FRAMES("BILDER"), INTERVAL("ABSTAND"), TIMER("TIMER"), ZOOM("ZOOM")
+        FRAMES("BILDER"), INTERVAL("ABSTAND"), TIMER("TIMER"), ZOOM("ZOOM"),
+        VEXP("BELICHT."), RES("AUFLÖSUNG"), FPS("FPS")
     }
 
     // ------------------------------------------------------------------ Kamera
@@ -102,6 +107,26 @@ class MainActivity : Activity() {
     private var torch = false
     private var volumeShutter = true
     private var camIndex = 0
+
+    // Video
+    private var videoManual = false
+    private var videoResIndex = 0
+    private var fps = 30
+    private var recordAudio = true
+    private var stabilize = true
+    private var hevc = false
+    private var videoSizes = listOf<Size>()
+    private var fpsOptions = listOf(30)
+    private var vstabModes = intArrayOf()
+    private var oisModes = intArrayOf()
+    private var fpsRanges = arrayOf<Range<Int>>()
+    private var videoSurface: Surface? = null
+    private var recorder: MediaRecorder? = null
+    private var recPfd: ParcelFileDescriptor? = null
+    private var recUri: Uri? = null
+    @Volatile private var recording = false
+    private var recStartMs = 0L
+    private var lastMime = "image/*"
 
     // Weißabgleich-Referenz (Tageslicht) für Kelvin
     private var refGains: RggbChannelVector? = null
@@ -165,13 +190,15 @@ class MainActivity : Activity() {
         findCameras()
         buildUi()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+            requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 1)
         }
     }
 
     override fun onRequestPermissionsResult(rc: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(rc, perms, res)
-        if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) {
+        val ci = perms.indexOf(Manifest.permission.CAMERA)
+        if (ci < 0) return
+        if (res.size > ci && res[ci] == PackageManager.PERMISSION_GRANTED) {
             if (texture.isAvailable) openCamera()
         } else {
             toast("Ohne Kamera-Erlaubnis geht es nicht")
@@ -187,6 +214,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (recording) stopRecording()
         job?.let { it.cancelled = true }
         job = null
         countdown = 0
@@ -247,6 +275,12 @@ class MainActivity : Activity() {
         redMode = prefs.getBoolean("red", false)
         volumeShutter = prefs.getBoolean("vol", true)
         camIndex = prefs.getInt("cam", 0)
+        videoManual = prefs.getBoolean("vman", false)
+        videoResIndex = prefs.getInt("vres", 0)
+        fps = prefs.getInt("fps", 30)
+        recordAudio = prefs.getBoolean("audio", true)
+        stabilize = prefs.getBoolean("stab", true)
+        hevc = prefs.getBoolean("hevc", false)
     }
 
     private fun savePrefs() {
@@ -257,6 +291,8 @@ class MainActivity : Activity() {
             .putInt("timer", timerS).putBoolean("raw", saveRaw).putBoolean("fullres", fullRes)
             .putInt("q", jpegQuality).putInt("nr", nrIndex).putBoolean("grid", showGrid)
             .putBoolean("red", redMode).putBoolean("vol", volumeShutter).putInt("cam", camIndex)
+            .putBoolean("vman", videoManual).putInt("vres", videoResIndex).putInt("fps", fps)
+            .putBoolean("audio", recordAudio).putBoolean("stab", stabilize).putBoolean("hevc", hevc)
             .apply()
     }
 
@@ -302,13 +338,16 @@ class MainActivity : Activity() {
         nrModes = c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
         awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: intArrayOf()
         flashOk = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
+        vstabModes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        oisModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
+        fpsRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: arrayOf()
         iso = iso.coerceIn(isoRange.lower, isoRange.upper)
         expNs = expNs.coerceIn(expRange.lower, expRange.upper)
         focusD = focusD.coerceIn(0f, max(minFocus, 0f))
         evIndex = evIndex.coerceIn(evRange.lower, evRange.upper)
         zoom = zoom.coerceIn(1f, max(1f, zoomMax))
         if (minFocus <= 0f) afAuto = true
-        if (!manualOk && mode != Mode.AUTO && mode != Mode.INTERVAL) mode = Mode.AUTO
+        if (!manualOk && mode != Mode.AUTO && mode != Mode.INTERVAL && mode != Mode.VIDEO) mode = Mode.AUTO
         refGains = null; refTransform = null
         isoSteps = buildIsoSteps(); timeSteps = buildTimeSteps()
     }
@@ -332,9 +371,30 @@ class MainActivity : Activity() {
                 jpegSizes.filter { it.width.toLong() * it.height <= 13_000_000L && abs(it.width.toFloat() / it.height - aspect) < 0.02f }
                     .maxByOrNull { it.width.toLong() * it.height } ?: big
             }
+            // ---- Video
+            val recSizes = map.getOutputSizes(MediaRecorder::class.java) ?: arrayOf()
+            val vs = ArrayList<Size>()
+            for (want in listOf(Size(3840, 2160), Size(2560, 1440), Size(1920, 1080), Size(1280, 720))) {
+                if (recSizes.any { it.width == want.width && it.height == want.height }) vs.add(want)
+            }
+            if (vs.isEmpty()) recSizes.filter { it.width <= 3840 }.maxByOrNull { it.width * it.height }?.let { vs.add(it) }
+            videoSizes = vs
+            if (videoResIndex !in videoSizes.indices) videoResIndex = max(0, videoSizes.indexOfFirst { it.width == 1920 })
+            val vSize = videoSizes.getOrNull(videoResIndex)
+            if (vSize != null) {
+                val minDur = try { map.getOutputMinFrameDuration(MediaRecorder::class.java, vSize) } catch (e: Exception) { 0L }
+                val opts = listOf(24, 25, 30, 60).filter { f ->
+                    fpsRanges.any { it.upper == f } && (minDur <= 0L || minDur <= 1_000_000_000L / f + 100_000L)
+                }
+                fpsOptions = opts.ifEmpty { listOf(30) }
+                if (fps !in fpsOptions) fps = if (30 in fpsOptions) 30 else fpsOptions.last()
+            }
+            val videoNow = mode == Mode.VIDEO && vSize != null
+            val pAspect = if (videoNow) vSize!!.width.toFloat() / vSize.height else aspect
+
             val prevSizes = map.getOutputSizes(SurfaceTexture::class.java)
             previewSize = prevSizes.filter {
-                it.width <= 1920 && it.height <= 1440 && abs(it.width.toFloat() / it.height - aspect) < 0.02f
+                it.width <= 1920 && it.height <= 1440 && abs(it.width.toFloat() / it.height - pAspect) < 0.02f
             }.maxByOrNull { it.width * it.height } ?: prevSizes.minByOrNull { abs(it.width - 1440) }!!
 
             jpegReader?.close(); rawReader?.close(); rawReader = null
@@ -348,6 +408,20 @@ class MainActivity : Activity() {
                         it.setOnImageAvailableListener({ r -> onRaw(r) }, h)
                     }
                 } else rawOk = false
+            }
+            videoSurface?.release(); videoSurface = null
+            if (videoNow) {
+                val surf = MediaCodec.createPersistentInputSurface()
+                // Oberfläche einmal mit einem Probe-Recorder vorbereiten
+                val dummy = java.io.File(cacheDir, "probe.mp4")
+                try {
+                    buildRecorder(surf, null, dummy.absolutePath, false).apply { prepare(); release() }
+                    videoSurface = surf
+                } catch (e: Exception) {
+                    surf.release()
+                    main.post { toast("Video wird nicht unterstützt: ${e.message}") }
+                }
+                dummy.delete()
             }
             main.post { layoutTexture(); refreshAllUi() }
             cm.openCamera(id, object : CameraDevice.StateCallback() {
@@ -372,6 +446,7 @@ class MainActivity : Activity() {
         jpegReader?.close(); jpegReader = null
         rawReader?.close(); rawReader = null
         previewSurface?.release(); previewSurface = null
+        videoSurface?.release(); videoSurface = null
         opening = false
     }
 
@@ -388,8 +463,9 @@ class MainActivity : Activity() {
         previewSurface?.release()
         val ps = Surface(st)
         previewSurface = ps
-        val outs = arrayListOf(ps, jpegReader!!.surface)
-        rawReader?.let { outs.add(it.surface) }
+        val vsurf = videoSurface
+        val outs = if (mode == Mode.VIDEO && vsurf != null) arrayListOf(ps, vsurf)
+        else arrayListOf(ps, jpegReader!!.surface).also { o -> rawReader?.let { o.add(it.surface) } }
         try {
             d.createCaptureSession(outs, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
@@ -397,7 +473,7 @@ class MainActivity : Activity() {
                     startPreview()
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    if (rawReader != null) {
+                    if (rawReader != null && mode != Mode.VIDEO) {
                         // manche Kameras schaffen RAW + JPEG + Vorschau nicht gleichzeitig
                         rawReader?.close(); rawReader = null; rawOk = false
                         createSession()
@@ -410,11 +486,24 @@ class MainActivity : Activity() {
     }
 
     // ================================================================== Anfragen bauen
-    private fun isManual(m: Mode = mode) = manualOk && m != Mode.AUTO
+    private fun isManual(m: Mode = mode) = manualOk && m != Mode.AUTO && (m != Mode.VIDEO || videoManual)
+    private fun frameNs() = 1_000_000_000L / max(1, fps)
+    private fun curTimeSteps(): List<Long> =
+        if (mode == Mode.VIDEO) timeSteps.filter { it <= frameNs() }.ifEmpty { listOf(frameNs()) } else timeSteps
 
     private fun applyCommon(b: CaptureRequest.Builder, still: Boolean) {
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        if (isManual()) {
+        val video = mode == Mode.VIDEO
+        if (video) {
+            fpsRanges.firstOrNull { it.lower == fps && it.upper == fps }
+                ?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        }
+        if (isManual() && video) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, min(expNs, frameNs()))
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs())
+        } else if (isManual()) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             if (still) {
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
@@ -434,12 +523,24 @@ class MainActivity : Activity() {
         }
         // Fokus
         if (afAuto || minFocus <= 0f) {
-            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            b.set(CaptureRequest.CONTROL_AF_MODE, if (video) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         } else {
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusD)
         }
         applyWb(b)
+        // Stabilisierung: im Video an (wenn gewünscht), bei Stativ-Modi aus
+        if (video && stabilize && vstabModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON))
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+        else if (vstabModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF))
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        if (oisModes.size > 1) {
+            val tripod = mode == Mode.STARS || mode == Mode.TRAILS || mode == Mode.LONG
+            val ois = if (tripod || (video && !stabilize)) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                      else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            if (oisModes.contains(ois)) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, ois)
+        }
         // Rauschunterdrückung
         val nrWanted = when (nrIndex) {
             0 -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
@@ -530,7 +631,7 @@ class MainActivity : Activity() {
         val s = session ?: return
         val d = device ?: return
         val ps = previewSurface ?: return
-        if (job != null) return
+        if (job != null || recording) return
         try {
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(ps)
@@ -541,6 +642,7 @@ class MainActivity : Activity() {
 
     // ================================================================== Auslöser
     private fun onShutter() {
+        if (recording) { stopRecording(); return }
         val j = job
         if (j != null) { cancelJob(j); return }
         if (countdown > 0 || shutter.state == 2) {
@@ -570,6 +672,7 @@ class MainActivity : Activity() {
 
     private fun startJob() {
         countdown = 0
+        if (mode == Mode.VIDEO) { startRecording(); return }
         val s = session ?: return
         val m = mode
         val total = when (m) {
@@ -577,6 +680,7 @@ class MainActivity : Activity() {
             Mode.STARS -> frames
             Mode.TRAILS, Mode.LONG -> max(2, frames)
             Mode.INTERVAL -> frames
+            Mode.VIDEO -> 1
         }.coerceIn(1, Stacker.MAX_FRAMES)
         val stack = when {
             m == Mode.TRAILS -> Stacker(lighten = true)
@@ -793,6 +897,125 @@ class MainActivity : Activity() {
         }
     }
 
+    // ================================================================== Video
+    private fun audioAllowed() = recordAudio &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun buildRecorder(surface: Surface, fd: java.io.FileDescriptor?, path: String?, audio: Boolean): MediaRecorder {
+        val size = videoSizes.getOrNull(videoResIndex) ?: Size(1920, 1080)
+        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
+        if (audio) r.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+        r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        if (fd != null) r.setOutputFile(fd) else r.setOutputFile(path)
+        val px = size.width.toLong() * size.height
+        val base = when {
+            px >= 3840L * 2160 -> 45_000_000
+            px >= 2560L * 1440 -> 30_000_000
+            px >= 1920L * 1080 -> 18_000_000
+            else -> 10_000_000
+        }
+        var br = if (fps >= 50) base * 3 / 2 else base
+        if (hevc) br = br * 6 / 10
+        r.setVideoEncodingBitRate(br)
+        r.setVideoFrameRate(fps)
+        r.setVideoSize(size.width, size.height)
+        r.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+        if (audio) {
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            r.setAudioEncodingBitRate(192_000)
+            r.setAudioSamplingRate(48_000)
+            r.setAudioChannels(2)
+        }
+        r.setOrientationHint(sensorOrientation)
+        r.setInputSurface(surface)
+        return r
+    }
+
+    private fun startRecording() {
+        val s = session; val d = device; val ps = previewSurface; val vsurf = videoSurface
+        if (s == null || d == null || ps == null || vsurf == null) { toast("Video nicht bereit"); shutter.state = 0; return }
+        try {
+            val v = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, "${stamp(System.currentTimeMillis())}.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/DTM Sternenkamera")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: throw Exception("kein Speicherplatz")
+            val pfd = contentResolver.openFileDescriptor(uri, "w") ?: throw Exception("Datei")
+            val r = buildRecorder(vsurf, pfd.fileDescriptor, null, audioAllowed())
+            r.prepare()
+            recorder = r; recPfd = pfd; recUri = uri
+            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            b.addTarget(ps); b.addTarget(vsurf)
+            applyCommon(b, false)
+            s.setRepeatingRequest(b.build(), previewCallback, camHandler)
+            r.start()
+            recording = true
+            recStartMs = SystemClock.uptimeMillis()
+            shutter.state = 1
+            main.post(recTick)
+        } catch (e: Exception) {
+            toast("Aufnahme-Fehler: ${e.message}")
+            cleanupRecorder(false)
+            shutter.state = 0
+            startPreview()
+        }
+    }
+
+    private fun stopRecording() {
+        if (!recording) return
+        recording = false
+        main.removeCallbacks(recTick)
+        var ok = true
+        try { session?.stopRepeating() } catch (e: Exception) { }
+        try { recorder?.stop() } catch (e: Exception) { ok = false; toast("Video zu kurz") }
+        cleanupRecorder(ok)
+        shutter.state = 0
+        setBig("")
+        refreshAllUi()
+        startPreview()
+    }
+
+    private fun cleanupRecorder(ok: Boolean) {
+        try { recorder?.release() } catch (e: Exception) { }
+        recorder = null
+        try { recPfd?.close() } catch (e: Exception) { }
+        recPfd = null
+        val uri = recUri ?: return
+        recUri = null
+        if (ok) {
+            val v = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+            contentResolver.update(uri, v, null, null)
+            lastUri = uri; lastMime = "video/*"
+            procHandler?.post {
+                try {
+                    val t = contentResolver.loadThumbnail(uri, Size(240, 240), null)
+                    main.post { thumb.setImageBitmap(t) }
+                } catch (e: Exception) { }
+            }
+        } else {
+            try { contentResolver.delete(uri, null, null) } catch (e: Exception) { }
+        }
+    }
+
+    private val recTick = object : Runnable {
+        override fun run() {
+            if (!recording) return
+            val sec = (SystemClock.uptimeMillis() - recStartMs) / 1000
+            infoText.text = "● REC  %02d:%02d".format(sec / 60, sec % 60) + "\n" + videoLabel() + " · ${fps} fps"
+            main.postDelayed(this, 500)
+        }
+    }
+
+    private fun videoLabel(): String {
+        val v = videoSizes.getOrNull(videoResIndex) ?: return "–"
+        return when (v.height) { 2160 -> "4K"; 1440 -> "1440p"; 1080 -> "1080p"; 720 -> "720p"; else -> "${v.width}×${v.height}" }
+    }
+
+    private val reopenLater = Runnable { reopenCamera() }
+
     // ================================================================== Speichern
     private fun stamp(ms: Long) = "DTM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date(ms))
 
@@ -811,6 +1034,7 @@ class MainActivity : Activity() {
         val v = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
         contentResolver.update(uri, v, null, null)
         lastUri = uri
+        lastMime = "image/*"
     }
 
     private fun saveJpeg(bytes: ByteArray, baseName: String) {
@@ -852,7 +1076,7 @@ class MainActivity : Activity() {
     private fun openGallery() {
         val u = lastUri
         try {
-            val i = if (u != null) Intent(Intent.ACTION_VIEW).setDataAndType(u, "image/*")
+            val i = if (u != null) Intent(Intent.ACTION_VIEW).setDataAndType(u, lastMime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             else Intent(Intent.ACTION_VIEW, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
             startActivity(i)
@@ -911,11 +1135,12 @@ class MainActivity : Activity() {
 
     // ================================================================== Modus wechseln
     private fun setMode(m: Mode) {
-        if (job != null) return
-        if (!manualOk && m != Mode.AUTO && m != Mode.INTERVAL) {
+        if (job != null || recording) return
+        if (!manualOk && m != Mode.AUTO && m != Mode.INTERVAL && m != Mode.VIDEO) {
             toast("Diese Kamera erlaubt keine manuelle Belichtung – andere Kamera in ⚙ wählen")
             return
         }
+        val sessionChange = (m == Mode.VIDEO) != (mode == Mode.VIDEO)
         mode = m
         when (m) {
             Mode.STARS -> {
@@ -942,16 +1167,31 @@ class MainActivity : Activity() {
             Mode.INTERVAL -> {
                 if (frames < 5) frames = 30
             }
+            Mode.VIDEO -> {
+                if (expNs > frameNs()) expNs = frameNs() / 2
+                if (iso > 3200) iso = isoSteps[nearestIdxI(isoSteps, 400)]
+            }
             else -> {}
         }
         closePanel()
         refreshAllUi()
-        startPreview()
+        if (sessionChange) reopenCamera() else startPreview()
         savePrefs()
     }
 
     private fun paramsFor(m: Mode): List<Param> {
         val l = ArrayList<Param>()
+        if (m == Mode.VIDEO) {
+            if (manualOk) l.add(Param.VEXP)
+            if (isManual(m)) { l.add(Param.ISO); l.add(Param.TIME) } else l.add(Param.EV)
+            if (minFocus > 0f) l.add(Param.FOCUS)
+            l.add(Param.WB)
+            if (videoSizes.size > 1) l.add(Param.RES)
+            if (fpsOptions.size > 1) l.add(Param.FPS)
+            l.add(Param.TIMER)
+            if (zoomMax > 1.01f) l.add(Param.ZOOM)
+            return l
+        }
         if (isManual(m)) { l.add(Param.ISO); l.add(Param.TIME) } else l.add(Param.EV)
         if (minFocus > 0f) l.add(Param.FOCUS)
         l.add(Param.WB)
@@ -972,12 +1212,15 @@ class MainActivity : Activity() {
         Param.INTERVAL -> "$intervalS s"
         Param.TIMER -> if (timerS == 0) "aus" else "$timerS s"
         Param.ZOOM -> "%.1f×".format(zoom)
+        Param.VEXP -> if (videoManual) "MANUELL" else "AUTO"
+        Param.RES -> videoLabel()
+        Param.FPS -> "$fps"
     }
 
     // Slider: Anzahl Schritte, aktueller Index, Setzen
     private fun paramCount(p: Param) = when (p) {
         Param.ISO -> isoSteps.size
-        Param.TIME -> timeSteps.size
+        Param.TIME -> curTimeSteps().size
         Param.FOCUS -> 201
         Param.WB -> wbCount()
         Param.EV -> evRange.upper - evRange.lower + 1
@@ -985,11 +1228,14 @@ class MainActivity : Activity() {
         Param.INTERVAL -> intervalSteps.size
         Param.TIMER -> timerSteps.size
         Param.ZOOM -> ((zoomMax - 1f) * 10).roundToInt() + 1
+        Param.VEXP -> 2
+        Param.RES -> videoSizes.size
+        Param.FPS -> fpsOptions.size
     }
 
     private fun paramIndex(p: Param) = when (p) {
         Param.ISO -> nearestIdxI(isoSteps, iso)
-        Param.TIME -> nearestIdx(timeSteps, expNs)
+        Param.TIME -> nearestIdx(curTimeSteps(), expNs)
         Param.FOCUS -> if (minFocus > 0) ((focusD / minFocus).toDouble().pow(0.5) * 200).roundToInt() else 0
         Param.WB -> wbIndex
         Param.EV -> evIndex - evRange.lower
@@ -997,12 +1243,15 @@ class MainActivity : Activity() {
         Param.INTERVAL -> nearestIdxI(intervalSteps, intervalS)
         Param.TIMER -> nearestIdxI(timerSteps, timerS)
         Param.ZOOM -> ((zoom - 1f) * 10).roundToInt()
+        Param.VEXP -> if (videoManual) 1 else 0
+        Param.RES -> videoResIndex
+        Param.FPS -> nearestIdxI(fpsOptions, fps)
     }
 
     private fun setParamIndex(p: Param, i: Int) {
         when (p) {
             Param.ISO -> iso = isoSteps[i]
-            Param.TIME -> expNs = timeSteps[i]
+            Param.TIME -> expNs = curTimeSteps()[i]
             Param.FOCUS -> { afAuto = false; focusD = ((i / 200.0).pow(2) * minFocus).toFloat() }
             Param.WB -> wbIndex = i
             Param.EV -> evIndex = evRange.lower + i
@@ -1010,11 +1259,17 @@ class MainActivity : Activity() {
             Param.INTERVAL -> intervalS = intervalSteps[i]
             Param.TIMER -> timerS = timerSteps[i]
             Param.ZOOM -> zoom = 1f + i / 10f
+            Param.VEXP -> videoManual = i == 1
+            Param.RES -> if (i != videoResIndex) {
+                videoResIndex = i
+                main.removeCallbacks(reopenLater); main.postDelayed(reopenLater, 700)
+            }
+            Param.FPS -> { fps = fpsOptions[i]; if (expNs > frameNs()) expNs = frameNs() }
         }
         updatePanelValue()
         refreshParamRow()
         updateInfo()
-        if (p != Param.FRAMES && p != Param.INTERVAL && p != Param.TIMER) startPreview()
+        if (p != Param.FRAMES && p != Param.INTERVAL && p != Param.TIMER && p != Param.RES) startPreview()
     }
 
     // ================================================================== UI bauen
@@ -1176,10 +1431,11 @@ class MainActivity : Activity() {
             val on = m == mode
             v.background = chipBg(on)
             v.setTextColor(if (on) Color.BLACK else Color.WHITE)
-            v.alpha = if (manualOk || m == Mode.AUTO || m == Mode.INTERVAL) 1f else 0.35f
+            v.alpha = if (manualOk || m == Mode.AUTO || m == Mode.INTERVAL || m == Mode.VIDEO) 1f else 0.35f
         }
         hintText.text = mode.hint + if (!manualOk) "\n⚠ Diese Kamera meldet keine manuelle Belichtung" else ""
         grid.visibility = if (showGrid) View.VISIBLE else View.GONE
+        shutter.invalidate()
         refreshParamRow()
         updateInfo()
     }
@@ -1248,8 +1504,12 @@ class MainActivity : Activity() {
 
     private fun updateInfo() {
         if (!::infoText.isInitialized) return
+        if (recording) return
         val sb = StringBuilder()
-        if (isManual()) {
+        if (mode == Mode.VIDEO) sb.append("Video ${videoLabel()} · $fps fps${if (hevc) " · HEVC" else ""}${if (audioAllowed()) " · Ton" else " · ohne Ton"}\n")
+        if (isManual() && mode == Mode.VIDEO) {
+            sb.append("ISO $iso · ${fmtTime(min(expNs, frameNs()))}")
+        } else if (isManual()) {
             sb.append("ISO $iso · ${fmtTime(expNs)}")
             val n = when (mode) { Mode.STARS -> frames; Mode.TRAILS, Mode.LONG -> max(2, frames); else -> 1 }
             if (n > 1) sb.append(" · ${n}× = gesamt ${fmtTime(expNs * n)}")
@@ -1259,7 +1519,7 @@ class MainActivity : Activity() {
         sb.append("\nFokus ${if (afAuto) "AF " + fmtFocus(liveFocus) else fmtFocus(focusD)} · WB ${wbLabel(wbIndex)}")
         if (zoom > 1.01f) sb.append(" · %.1f×".format(zoom))
         if (saveRaw && rawReader != null) sb.append(" · RAW")
-        sb.append("\nmax. Belichtung: ${fmtTime(expRange.upper)} · ISO ${isoRange.lower}–${isoRange.upper}")
+        if (mode != Mode.VIDEO) sb.append("\nmax. Belichtung: ${fmtTime(expRange.upper)} · ISO ${isoRange.lower}–${isoRange.upper}")
         infoText.text = sb.toString()
     }
 
@@ -1287,7 +1547,7 @@ class MainActivity : Activity() {
 
     // ================================================================== Einstellungen
     private fun showSettings() {
-        if (job != null) return
+        if (job != null || recording) return
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(20), dpi(10), dpi(20), dpi(10)) }
         fun sw(title: String, value: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
             val s = Switch(this).apply {
@@ -1306,6 +1566,15 @@ class MainActivity : Activity() {
         sw("Rotlicht-Nachtmodus (schont die Augen)", redMode) { redMode = it }
         sw("Taschenlampe", torch, flashOk) { torch = it }
         sw("Lautstärketaste = Auslöser", volumeShutter) { volumeShutter = it }
+
+        label("Video")
+        sw("Ton aufnehmen", recordAudio) {
+            recordAudio = it
+            if (it && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+        }
+        sw("Video-Stabilisierung", stabilize) { stabilize = it }
+        sw("HEVC / H.265 (kleinere Dateien)", hevc) { hevc = it }
 
         label("Rauschunterdrückung")
         val nrGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
@@ -1342,7 +1611,8 @@ class MainActivity : Activity() {
                    "• Ist die max. Belichtung deiner Kamera kurz, nimm mehrere BILDER – sie werden gemittelt (wie eine lange Belichtung, aber weniger Rauschen)\n" +
                    "• 500er-Regel gegen Strich-Sterne: Weitwinkel ca. 15–20 s\n" +
                    "• LANGZEIT tagsüber: niedrige ISO, kurze Zeit, 20–60 Bilder\n" +
-                   "• Bilder liegen in Galerie → Pictures/DTM Sternenkamera"
+                   "• Video: BELICHT. auf MANUELL = feste ISO/Zeit (Zeit max. 1/Bildrate); für flüssige Bewegung ca. 1/(2×fps)\n" +
+                   "• Bilder: Pictures/DTM Sternenkamera · Videos: Movies/DTM Sternenkamera"
         })
 
         val scroll = ScrollView(this).apply { addView(box) }
@@ -1384,7 +1654,10 @@ class MainActivity : Activity() {
             val cx = width / 2f; val cy = height / 2f; val r = min(cx, cy) - dp(4f)
             cv.drawCircle(cx, cy, r, ring)
             when (state) {
-                0 -> { fill.color = if (isManual()) accent else Color.WHITE; cv.drawCircle(cx, cy, r - dp(8f), fill) }
+                0 -> {
+                    fill.color = if (mode == Mode.VIDEO) Color.rgb(230, 40, 40) else if (isManual()) accent else Color.WHITE
+                    cv.drawCircle(cx, cy, r - dp(if (mode == Mode.VIDEO) 14f else 8f), fill)
+                }
                 1 -> { fill.color = Color.rgb(230, 50, 50); val s = r * 0.45f; cv.drawRoundRect(cx - s, cy - s, cx + s, cy + s, dp(6f), dp(6f), fill) }
                 else -> { fill.color = Color.rgb(230, 120, 50); cv.drawCircle(cx, cy, r - dp(8f), fill) }
             }
