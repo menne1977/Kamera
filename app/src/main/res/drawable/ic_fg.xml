@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Kameragehäuse -->
+    <path android:fillColor="#2A3358"
+        android:pathData="M30,44 L42,44 L46,38 L62,38 L66,44 L78,44 Q82,44 82,48 L82,72 Q82,76 78,76 L30,76 Q26,76 26,72 L26,48 Q26,44 30,44 Z" />
+    <!-- Objektiv -->
+    <path android:fillColor="#8FA8FF"
+        android:pathData="M54,47 A13,13 0 1,1 53.99,47 Z" />
+    <path android:fillColor="#0B1026"
+        android:pathData="M54,51 A9,9 0 1,1 53.99,51 Z" />
+    <!-- Stern im Objektiv -->
+    <path android:fillColor="#FFE27A"
+        android:pathData="M54,54 L55.6,58.4 L60,60 L55.6,61.6 L54,66 L52.4,61.6 L48,60 L52.4,58.4 Z" />
+    <!-- kleine Sterne -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M34,28 L35,31 L38,32 L35,33 L34,36 L33,33 L30,32 L33,31 Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M76,26 L76.7,28.3 L79,29 L76.7,29.7 L76,32 L75.3,29.7 L73,29 L75.3,28.3 Z" />
+</vector>
