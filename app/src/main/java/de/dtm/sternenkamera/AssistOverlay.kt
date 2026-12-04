@@ -23,6 +23,8 @@ class AssistOverlay(c: Context, private val tex: View, private val topBar: View,
     var focusUntil = 0L
     var lockText = ""
     var pano: PanoUi? = null
+    var cropAspect = 0f       // Breite/Höhe im Hochformat, 0 = kein Rahmen
+    var vignette = false
 
     private val dp = resources.displayMetrics.density
     private val peakPaint = Paint().apply { color = Color.rgb(255, 40, 90); strokeCap = Paint.Cap.SQUARE }
@@ -37,8 +39,28 @@ class AssistOverlay(c: Context, private val tex: View, private val topBar: View,
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private var pts = FloatArray(0)
 
+    private val shade = Paint().apply { color = Color.argb(150, 0, 0, 0) }
+    private val frame = Paint().apply { color = Color.argb(200, 255, 255, 255); style = Paint.Style.STROKE; strokeWidth = 2f }
+    private val vigPaint = Paint()
+
     override fun onDraw(cv: Canvas) {
         val tx = tex.x; val ty = tex.y; val tw = tex.width.toFloat(); val th = tex.height.toFloat()
+        if (vignette && tw > 0) {
+            vigPaint.shader = RadialGradient(tx + tw / 2, ty + th / 2, hypot(tw, th) / 2,
+                intArrayOf(0, 0, Color.argb(150, 0, 0, 0)), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            cv.drawRect(tx, ty, tx + tw, ty + th, vigPaint)
+        }
+        if (cropAspect > 0f && tw > 0) {
+            // Zuschnitt-Rahmen: außen abdunkeln
+            var cw = tw; var ch = th
+            if (tw / th > cropAspect) cw = th * cropAspect else ch = tw / cropAspect
+            val l = tx + (tw - cw) / 2; val t = ty + (th - ch) / 2
+            cv.drawRect(tx, ty, tx + tw, t, shade)
+            cv.drawRect(tx, t + ch, tx + tw, ty + th, shade)
+            cv.drawRect(tx, t, l, t + ch, shade)
+            cv.drawRect(l + cw, t, tx + tw, t + ch, shade)
+            cv.drawRect(l, t, l + cw, t + ch, frame)
+        }
         val a = analysis
         if (a != null && tw > 0) {
             val sx = tw / a.w; val sy = th / a.h
